@@ -1,17 +1,25 @@
 extends Node
 # Net test modes, started by main.gd (the game is the parent node, g):
 #   --net-selfcheck [--net-shots DIR]  parent: checks the invite code, runs a host and a client process over loopback,
-#                              prints NETSELFCHECK OK or NETSELFCHECK FAIL: <first failed check>. With --net-shots the
+#                              then a second pair through the title's lobby (T6) and the save guard (T7), and prints
+#                              NETSELFCHECK OK or NETSELFCHECK FAIL: <first failed check>. With --net-shots the
 #                              two children run in windows (no --headless) and each saves DIR/net_<role>.png
-#   --net-selfcheck-host       child: hosts without UPnP, rigs the run for the client's turn, writes user://net_host.txt
+#   --net-selfcheck-host       child: hosts on 127.0.0.1, rigs the run for the client's turn, writes user://net_host.txt
 #   --net-selfcheck-client C   child: joins code C, plays a scripted turn through the real input and buttons,
 #                              writes user://net_client.txt
-#   --host / --join C          by hand: a real two-player run (host with UPnP and print the code, or join a code)
-#   --upnp-probe               the real router once: discover, map, read the address, delete the mapping
+#   --net-lobby-host           child: Host on the title (this PC's Tailscale address, or 127.0.0.1 without one),
+#                              waits on the code screen, then the pause menu's code and Stop hosting
+#   --net-lobby-client C       child: Join on the title, types C into the field and presses Connect; then, aboard,
+#                              New run, Save and Save and quit, which must leave the host's save as it was
+#   --host / --join C          by hand: a real two-player run (host on Tailscale and print the code, or join a code)
+# Every net mode saves the run to a scratch file (main.gd _run_path), never user://run.json.
 
 const HOST_FILE := "user://net_host.txt"
 const CLIENT_FILE := "user://net_client.txt"
-const PARENT_WAIT := 45000   # ms; longer than each child's report deadline
+const LHOST_FILE := "user://net_lobby_host.txt"
+const LCLIENT_FILE := "user://net_lobby_client.txt"
+const THIRD_FILE := "user://net_lobby_third.txt"
+const PARENT_WAIT := 45000   # ms per pair; longer than each child's report deadline
 const REPORT_BY := 30000     # ms; a child reports by then whatever happened
 const QUIT_AT := 60000       # ms; a child quits by itself even if nobody kills it
 const SETTLE := 1500         # ms after the last action before the state is compared
@@ -65,19 +73,40 @@ func _ready() -> void:
 		role = "host"
 		g.meta.unlocks = []   # the same start whatever this PC has unlocked (a test never saves meta)
 		g.new_run()
-		res = g.net_host(Net.PORT, false)   # loopback: the router is never touched
-		res.code = net.code_for("127.0.0.1", res.port) if res.ok else ""
+		res = g.net_host(Net.PORT, "127.0.0.1")   # loopback
 		_write(HOST_FILE, {"done": not res.ok, "ok": res.ok, "port": res.port, "code": res.code})
 	elif "--net-selfcheck-client" in a:
 		Engine.max_fps = 60
 		role = "client"
 		res = {"code": _arg(a, "--net-selfcheck-client")}
 		res.ok = g.net_join(res.code)
-	elif "--upnp-probe" in a:
-		_probe()
+	elif "--net-lobby-host" in a:
+		Engine.max_fps = 60
+		role = "lhost"
+		g.meta.unlocks = []
+		cap.ts = Net.tailscale_ip() != ""
+		if not cap.ts:
+			g.host_ip = "127.0.0.1"
+		g._title()
+		_press("Host")   # the title's button: carries on the saved run (the parent's scratch "host save")
+		cap.merge({"hosting": g.net_role == "host", "lobby": _lobby("lobby"), "day": g.day, "code_shown": _shown(net.code),
+			"host_btn_h": _min_btn_h()})
+		res = {"ticks0": g.ticks}
+		_write(LHOST_FILE, {"code": net.code, "ok": cap.hosting})
+	elif "--net-lobby-client" in a:
+		Engine.max_fps = 60
+		role = "lclient"
+		res = {"code": _arg(a, "--net-lobby-client")}
+		g.connect_wait = 2.0   # the unreachable code below gives up sooner than a player's would
+		g._title()
+	elif "--net-lobby-third" in a:
+		Engine.max_fps = 60
+		role = "third"
+		res = {"code": _arg(a, "--net-lobby-third")}
+		g._title()
 	elif "--host" in a:
-		net.upnp_done.connect(func(r): print("HOST ", r.message, ("\nHOST code " + r.code) if r.code != "" else ""))
-		print("HOST ", g.net_host().message)
+		var r: Dictionary = g.net_host()
+		print("HOST ", r.message, ("\nHOST code " + r.code.to_upper()) if r.ok else "")
 		multiplayer.peer_connected.connect(func(id): print("HOST friend joined (peer %d)" % id))
 		multiplayer.peer_disconnected.connect(func(id): print("HOST friend left (peer %d)" % id))
 	elif "--join" in a:
@@ -97,8 +126,14 @@ func _process(_dt: float) -> void:
 		return
 	if role == "host":
 		_host_frame(t)
-	else:
+	elif role == "client":
 		_client_frame(t)
+	elif role == "lhost":
+		_lhost_frame(t)
+	elif role == "third":
+		_third_frame(t)
+	else:
+		_lclient_frame(t)
 
 
 # ---------- host ----------
@@ -358,33 +393,12 @@ func _parent() -> void:
 		print("NETSELFCHECK FAIL: ", fail)
 		get_tree().quit()
 		return
-	for f in [HOST_FILE, CLIENT_FILE]:
-		if FileAccess.file_exists(f):
-			DirAccess.remove_absolute(ProjectSettings.globalize_path(f))
-	var exe := OS.get_executable_path()
-	var base := ["--headless"] if shots == "" else ["--audio-driver", "Dummy", "--resolution", "1280x720"]
-	if OS.has_feature("editor"):
-		base += ["--path", ProjectSettings.globalize_path("res://")]
-	base.append("--")
-	var extra := [] if shots == "" else ["--net-shots", shots]
-	var hp := OS.create_process(exe, base + ["--net-selfcheck-host"] + extra)
-	var cp := -1
-	var h := {}
-	var c := {}
-	# blocking on purpose: no frames pass, so --quit-after cannot end the wait early
-	while Time.get_ticks_msec() - start < PARENT_WAIT and hp > 0:
-		h = _read(HOST_FILE)
-		c = _read(CLIENT_FILE)
-		if cp == -1 and h.get("code", "") != "":
-			cp = OS.create_process(exe, base + ["--net-selfcheck-client", h.code] + extra)
-			if cp <= 0:
-				break
-		if h.get("done", false) and c.get("done", false):
-			break
-		OS.delay_msec(100)
-	for pid in [hp, cp]:
-		if pid > 0 and OS.is_process_running(pid):
-			OS.kill(pid)
+	var real := _real_hashes()   # the player's own save and settings: no part of this may change them
+	var r := _pair(["--net-selfcheck-host"], "--net-selfcheck-client", HOST_FILE, CLIENT_FILE, shots != "")
+	var h: Dictionary = r[0]
+	var c: Dictionary = r[1]
+	var hp: int = r[2]
+	var cp: int = r[3]
 	print("NETSELFCHECK host ", h)
 	print("NETSELFCHECK client ", c)
 	var solo := "The game is paused while this is open."
@@ -427,13 +441,111 @@ func _parent() -> void:
 		["rejoin_mid_run_gets_state", h.get("rejoined", false) and c.get("rejoin_run", -1) == h.get("run_id", -2)],
 		["host_gone_client_to_title", "closed" in str(c.get("host_gone", "")) and c.get("role_after", "x") == ""],
 	]
+	if _failed(checks):
+		return
+	# the lobby pair. The parent writes a "host save" to the scratch run file first (the host's Host carries it on);
+	# pair one is over, so its host's death (which deletes the run file) cannot race this
+	var scratch: String = g._run_path()
+	if scratch == g.RUN_SAVE:
+		_failed([["scratch_run_path", false]])
+		return
+	g.day = 3
+	var wrote: bool = g._save_run_file()
+	var sum0 := FileAccess.get_sha256(scratch)
+	r = _pair(["--net-lobby-host"], "--net-lobby-client", LHOST_FILE, LCLIENT_FILE, false, "--net-lobby-third")
+	var lh: Dictionary = r[0]
+	var lc: Dictionary = r[1]
+	var third := _read(THIRD_FILE)
+	var sum1 := FileAccess.get_sha256(scratch)
+	var ts: bool = lh.get("ts", false)
+	for f in [LHOST_FILE, LCLIENT_FILE, THIRD_FILE, scratch]:
+		if FileAccess.file_exists(f):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(f))   # the host's file holds the code
+	lh.erase("code")   # never printed: on Tailscale it holds this PC's address
+	print("NETSELFCHECK lobby host ", lh)
+	print("NETSELFCHECK lobby client ", lc)
+	checks = [
+		["lobby_host_started", r[2] > 0 and lh.get("done", false)],
+		["lobby_client_started", r[3] > 0 and lc.get("done", false)],
+		["t6_host_button_hosts", lh.get("hosting", false) and lh.get("lobby", false) and lh.get("code_shown", false)],
+		["t6_host_carries_on_saved_run", wrote and int(lh.get("day", 0)) == 3],
+		["t6_world_still_in_lobby_alone", int(lh.get("alone_ticks", -1)) == 0],
+		["t6_join_screen_focused", lc.get("join_screen", false)],
+		["t6_game_keys_typed_not_played", lc.get("keys_quiet", false) and lc.get("unfocused_bj_stay", false)],
+		["t6_buttons_44px", float(lh.get("host_btn_h", 0)) >= 44.0 and float(lc.get("join_btn_h", 0)) >= 44.0
+			and float(lc.get("title_btn_h", 0)) >= 44.0],
+		["t6_bad_code_error", lc.get("bad_code_error", false)],
+		["t6_esc_in_field_goes_back", lc.get("esc_in_field", false)],
+		["t6_connecting_shown", lc.get("busy", false)],
+		["t6_back_cancels_connecting", lc.get("back_cancels", false)],
+		["t6_unreachable_error", lc.get("unreachable_error", false)],
+		["ac1_typed_code_and_connect", lc.get("typed", false) and lc.get("joined", false) and lc.get("lobby_closed", false)],
+		["ac1_client_gets_host_run", int(lc.get("day", 0)) == 3],
+		["t6_full_game_error", third.get("full", false)],
+		["t6_friend_closes_host_lobby", lh.get("lobby_closed_on_join", false) and lh.get("world_ran_with_friend", false)],
+		["t6_menu_shows_code_again", lh.get("code_again", false) and lh.get("back_to_menu", false)],
+		["t6_menu_stops_hosting", lh.get("stopped", false)],
+		["t6_title_stops_hosting", lh.get("rehosted", false) and lh.get("esc_leaves", false)],
+		["t7_client_never_loads_a_save", lc.get("client_load_refused", false)],
+		["t7_client_leaves_host_save", sum0 != "" and sum1 == sum0 and lc.get("save_same", false)],
+		["t7_own_save_loads_after_leaving", lc.get("loadable_after_leave", false)],
+		["real_save_untouched", _real_hashes() == real],
+	]
+	if _failed(checks):
+		return
+	print("NETSELFCHECK tailscale join: ", "passed" if ts else "skipped (no Tailscale address on this PC)")
+	print("NETSELFCHECK OK")
+	get_tree().quit()
+
+
+func _failed(checks: Array) -> bool:
 	for k in checks:
 		if not k[1]:
 			print("NETSELFCHECK FAIL: ", k[0])
 			get_tree().quit()
-			return
-	print("NETSELFCHECK OK")
-	get_tree().quit()
+			return true
+	return false
+
+
+func _real_hashes() -> Array:
+	return ["user://run.json", "user://tithe.cfg"].map(func(f): return FileAccess.get_sha256(f))
+
+
+func _pair(host_args: Array, client_flag: String, hf: String, cf: String, windowed: bool, third_flag := "") -> Array:
+	# a host process, then a client given the host's code; each writes its report to a file. Returns [h, c, hpid, cpid].
+	# With third_flag, a third process gets the code once the client says it is aboard.
+	for f in [hf, cf, THIRD_FILE]:
+		if FileAccess.file_exists(f):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(f))
+	var exe := OS.get_executable_path()
+	var base := ["--audio-driver", "Dummy", "--resolution", "1280x720"] if windowed else ["--headless"]
+	if OS.has_feature("editor"):
+		base += ["--path", ProjectSettings.globalize_path("res://")]
+	base.append("--")
+	var extra := ["--net-shots", shots] if windowed else []
+	var t0 := Time.get_ticks_msec()
+	var hp := OS.create_process(exe, base + host_args + extra)
+	var cp := -1
+	var tp := -1
+	var h := {}
+	var c := {}
+	# blocking on purpose: no frames pass, so --quit-after cannot end the wait early
+	while Time.get_ticks_msec() - t0 < PARENT_WAIT and hp > 0:
+		h = _read(hf)
+		c = _read(cf)
+		if cp == -1 and h.get("code", "") != "":
+			cp = OS.create_process(exe, base + [client_flag, h.code] + extra)
+			if cp <= 0:
+				break
+		if tp == -1 and third_flag != "" and c.get("aboard", false):
+			tp = OS.create_process(exe, base + [third_flag, h.code])
+		if h.get("done", false) and c.get("done", false):
+			break
+		OS.delay_msec(100)
+	for pid in [hp, cp, tp]:
+		if pid > 0 and OS.is_process_running(pid):
+			OS.kill(pid)
+	return [h, c, hp, cp]
 
 
 func _same(h: Dictionary, c: Dictionary, k: String) -> bool:
@@ -459,28 +571,195 @@ func _pure_checks() -> String:
 			return "ip_class " + ip
 	if Net.mask("203.0.113.9") != "203.x.x.x" or Net.mask("2001:db8::1") != "(hidden)":
 		return "mask"
+	var ts := Net.tailscale_ip()
+	if ts != "" and Net.ip_class(ts) != "CGNAT":
+		return "tailscale_ip_in_range"
+	var lan := {"name": "eth0", "friendly": "Ethernet", "addresses": ["192.168.1.5", "fe80::1"]}
+	var other := {"name": "x", "friendly": "Other VPN", "addresses": ["100.100.1.1"]}
+	var tsif := {"name": "y", "friendly": "Tailscale", "addresses": ["fd7a:115c::1", "100.70.2.3"]}
+	if Net.tailscale_ip([]) != "" or Net.tailscale_ip([lan]) != "" or Net.tailscale_ip([lan, other, tsif]) != "100.70.2.3" \
+			or Net.tailscale_ip([lan, other]) != "100.100.1.1":
+		return "tailscale_ip_choice"
 	return ""
 
 
-func _probe() -> void:
-	var r: Dictionary = net.upnp_open(Net.PORT)
-	for s in r.steps:
-		print("UPNP ", s[0], ": ", s[1], " ", Net.upnp_name(s[1]))
-	if r.mapped:
-		print("UPNP query_external_address (no result code): ", Net.mask(r.external))
-		var e: int = r.upnp.delete_port_mapping(r.mapped, "UDP")
-		print("UPNP delete_port_mapping UDP %d: %d %s" % [r.mapped, e, Net.upnp_name(e)])
-		if e != UPNP.UPNP_RESULT_SUCCESS:
-			print("UPNP PROBE FAILED: could not remove the mapping, UDP port %d is still open on the router" % r.mapped)
-			get_tree().quit()
-			return
-	if r.ok:
-		print("UPNP PROBE OK: port %d UDP opened and closed again, external %s" % [Net.PORT, Net.mask(r.external)])
-	elif "CGNAT" in r.why:
-		print("UPNP PROBE CGNAT: ", r.why)
+# ---------- lobby pair (T6, T7) ----------
+
+func _lhost_frame(t: int) -> void:
+	match step:
+		0:   # on the code screen, alone: the world stands still; a friend coming aboard closes the screen
+			if g.players.is_empty():
+				cap.alone_ticks = g.ticks - res.ticks0
+				if t > REPORT_BY:
+					_finish(LHOST_FILE, cap.merged({"done": true}))
+			else:
+				cap.lobby_closed_on_join = g.modal == null and not g.at_title
+				res.ticks1 = g.ticks
+				_next(t)
+		1:   # the friend leaves (Save and quit on their side); then the pause menu's code, Stop hosting, and the title
+			if g.players.is_empty() and t > step_t + 300:
+				cap.world_ran_with_friend = g.ticks > res.ticks1
+				g._menu()
+				_press("Invite code")
+				cap.code_again = _shown(net.code)
+				_press("Back")
+				cap.back_to_menu = _button("Stop hosting") != null
+				_press("Stop hosting")
+				cap.stopped = g.net_role == "" and net.state == "idle" and _button("Stop hosting") == null and _button("Resume") != null
+				g._title()
+				_press("Host")
+				cap.rehosted = g.net_role == "host" and _lobby("lobby")
+				_push_key(KEY_ESCAPE)   # ESC on the code screen: Back, to the title, which stops hosting
+				cap.esc_leaves = g.net_role == "" and net.state == "idle" and g.at_title and _button("Host") != null
+				_finish(LHOST_FILE, cap.merged({"done": true}))
+			elif t > REPORT_BY:
+				_finish(LHOST_FILE, cap.merged({"done": true}))
+
+
+func _lclient_frame(t: int) -> void:
+	if t > REPORT_BY and not reported:
+		_finish(LCLIENT_FILE, cap.merged({"done": true, "step": step}))
+		return
+	match step:
+		0:   # Join on the title; type a short code with game keys among it
+			if t > 300:
+				cap.title_btn_h = _min_btn_h()
+				_press("Join")
+				cap.join_btn_h = _min_btn_h()
+				var le = _field()
+				cap.join_screen = le != null and g.get_viewport().gui_get_focus_owner() == le
+				res.muted0 = g.muted
+				_type("7f00wjmseb")   # W, J, M, S are not hex; E and B are hex, and game keys too
+				_next(t)
+		1:   # (a LineEdit reports typing a frame later) no game key acted; Enter: an error; ESC in the field: back
+			cap.keys_quiet = _field() != null and _field().text == "7F00EB" and g.muted == res.muted0 and _lobby("join")
+			g.get_viewport().gui_release_focus()   # a field the player has clicked away from: B and J are not Back here
+			_push_key(KEY_B, 98)
+			_push_key(KEY_J, 106)
+			cap.unfocused_bj_stay = _lobby("join")
+			_field().grab_focus()
+			_push_key(KEY_ENTER)
+			cap.bad_code_error = _lobby("join") and "12 characters" in g.lobby_err and _shown(g.lobby_err)
+			_push_key(KEY_ESCAPE)   # in the field: back to the title (on the next frame)
+			_next(t)
+		2:   # a code nobody answers: Connect shows the wait, and ESC gives up on it
+			cap.esc_in_field = g.at_title and _button("Join") != null and not _lobby("join")
+			_press("Join")
+			_clear()
+			_type(net.code_for("127.0.0.1", 9))
+			_press("Connect")
+			cap.busy = g.net_role == "client" and _lobby("join") and _button("Connect") != null and _button("Connect").disabled
+			_push_key(KEY_ESCAPE)
+			cap.back_cancels = g.net_role == "" and net.state == "idle" and g.at_title and _button("Join") != null
+			_press("Join")
+			_press("Connect")   # the field kept the code: this time wait it out
+			_next(t)
+		3:
+			if g.lobby_err != "" or t > step_t + 8000:
+				cap.unreachable_error = g.lobby_err == g.UNREACHABLE and _lobby("join") and g.net_role == "" and _shown(g.lobby_err)
+				_clear()
+				_type(res.code.to_lower() + "w")   # the host's code, typed; the field shows it in capitals
+				_next(t)
+		4:
+			cap.typed = _field() != null and _field().text == res.code.to_upper()
+			_press("Connect")
+			_next(t)
+		5:
+			if g.joined and g.snap_seq > 0:
+				cap.joined = true
+				cap.lobby_closed = g.modal == null and not g.at_title
+				cap.day = g.day
+				_write(LCLIENT_FILE, {"aboard": true})   # the parent now sends a third player, who must be told it is full
+				_next(t)
+		6:   # T7: aboard a friend's run, New run, Save, a death and Save and quit leave the host's save as it was
+			if FileAccess.file_exists(THIRD_FILE) or t > step_t + 8000:
+				var f: String = g._run_path()
+				var h0 := FileAccess.get_sha256(f)
+				cap.client_load_refused = not g._load_run_file()
+				g._title_new()
+				g._menu_save()
+				g._end("The test is over.")
+				g._save_quit()   # quits when this frame ends: everything below runs first
+				cap.save_same = h0 != "" and FileAccess.get_sha256(f) == h0
+				g._leave("The test leaves.")
+				cap.loadable_after_leave = g._load_run_file() and g.day == 3   # alone again, its own save loads
+				_finish(LCLIENT_FILE, cap.merged({"done": true}))
+
+
+func _third_frame(t: int) -> void:
+	# a third player: Join with the code while two are aboard; the join screen must say the game is full
+	if step == 0 and t > 300:
+		_press("Join")
+		_type(res.code)
+		_press("Connect")
+		_next(t)
+	elif step == 1 and (g.lobby_err != "" or t > step_t + 8000):
+		_finish(THIRD_FILE, {"done": true, "full": g.lobby_err == "Your friend's game already has two players."
+			and _lobby("join") and _shown(g.lobby_err) and g.net_role == ""})
+		get_tree().quit()
+
+
+func _press(text: String) -> void:
+	# a button of the open screen, pressed as a click would
+	var b := _button(text)
+	if b:
+		b.pressed.emit()
 	else:
-		print("UPNP PROBE FAILED: ", r.why)
-	get_tree().quit()
+		cap["missing_" + text.to_snake_case()] = true
+
+
+func _button(text: String) -> Button:
+	if g.modal == null:
+		return null
+	for b in g.modal.find_children("*", "Button", true, false):
+		if b.text == text:
+			return b
+	return null
+
+
+func _min_btn_h() -> float:
+	# the shortest button on the open screen, as its theme lays it out
+	var h := 9999.0
+	if g.modal != null:
+		for b in g.modal.find_children("*", "Button", true, false):
+			h = minf(h, b.get_combined_minimum_size().y)
+	return h
+
+
+func _field() -> LineEdit:
+	return g.modal.find_child("code", true, false) if g.modal != null else null
+
+
+func _lobby(kind: String) -> bool:
+	return g.modal != null and g.modal.has_meta(kind)
+
+
+func _shown(text: String) -> bool:
+	# a label on the open screen says exactly this (the code is shown in capitals)
+	if g.modal == null or text == "":
+		return false
+	return g.modal.find_children("*", "Label", true, false).any(func(l): return l.text == text or l.text == text.to_upper())
+
+
+func _push_key(k: int, uni := 0) -> void:
+	# a key press and release through the window's input: the focused field takes it first, else the game does
+	for down in [true, false]:
+		var e := InputEventKey.new()
+		e.keycode = k as Key
+		e.physical_keycode = k as Key
+		e.unicode = uni if down else 0
+		e.pressed = down
+		g.get_viewport().push_input(e)
+
+
+func _type(s: String) -> void:
+	for ch in s:
+		_push_key(OS.find_keycode_from_string(ch.to_upper()), ch.unicode_at(0))
+
+
+func _clear() -> void:
+	for i in 14:
+		_push_key(KEY_BACKSPACE)
 
 
 func _arg(a: PackedStringArray, flag: String) -> String:

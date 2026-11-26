@@ -271,9 +271,17 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - Known limits: the whole run is sent reliably 10 times a second (a lost packet stalls the rest); no client-side prediction; host's Workshop does not refresh while open.
 - Rule change for the friend only: offer needs an altar, render a vat, cast a rod.
 
-### Next: checkpoint 4 (T7 save guards, then T6 lobby + Tailscale code)
+### Checkpoint 4: PASS (2026-11-26)
 
-- IN PROGRESS: one Opus agent in `.claude/worktrees/mp4`. See the overnight rulings above.
+- T7 + T6 + Tailscale by an Opus sub-agent. UPnP and `--upnp-probe` deleted. Host binds only the Tailscale address.
+- Checks run by the lead: `NETSELFCHECK OK` with `NETSELFCHECK tailscale join: passed`; role guard removed from the write -> `t7_client_leaves_host_save` (AC8), restored; `SELFCHECK OK, died on day 2`; playtest ISSUE kinds in baseline; save hashes unchanged; no Tailscale address or real code in the repo.
+- AC1 through the real lobby (typed code, Connect) in two processes; AC2 as rewritten under D3. Title, host-code and bad-code screenshots viewed.
+- Choices to overrule if wanted: friend joining closes the host's code screen; on Join only ESC goes back (B is a hex digit); hosting continues the saved run if there is one.
+- Not proven: a join between two real PCs (Windows Firewall may block the first one); version mismatch on the Join screen; Copy button; the no-Tailscale branch on a PC without it.
+
+### Next: checkpoint 5 (T9 net play test, then T10 export)
+
+- IN PROGRESS: one agent in `.claude/worktrees/mp5`. See the overnight rulings above.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 

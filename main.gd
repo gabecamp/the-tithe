@@ -400,7 +400,7 @@ func _ready() -> void:
 	multiplayer.peer_disconnected.connect(_friend_gone)
 	multiplayer.connected_to_server.connect(func(): if net_role == "client": _s_hello.rpc_id(1, PROTO))
 	multiplayer.server_disconnected.connect(func(): _leave.call_deferred("Your friend's game has closed. You are back on your own."))
-	multiplayer.connection_failed.connect(func(): _leave.call_deferred("Could not reach your friend's game."))
+	multiplayer.connection_failed.connect(func(): _leave.call_deferred(UNREACHABLE))
 	new_run()
 	if not _testing():
 		_apply_window()
@@ -1274,7 +1274,9 @@ func _unhandled_input(e: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		return
 	# ESC backs out of a modal that offers a way back (bestiary, menu, settings); choices like the tithe stay put
-	if modal != null and key_down and (e.physical_keycode == KEY_ESCAPE or e.physical_keycode == K("bestiary") or e.physical_keycode == K("workshop")):
+	# (on the join screen only ESC: B, and maybe a rebound key, are letters of a code)
+	if modal != null and key_down and (e.physical_keycode == KEY_ESCAPE or (not modal.has_meta("join")
+			and (e.physical_keycode == K("bestiary") or e.physical_keycode == K("workshop")))):
 		for b in modal.find_children("*", "Button", true, false):
 			if b.text == "Close" or b.text == "Resume":
 				_close_modal()
@@ -1764,8 +1766,7 @@ func _end(reason: String, bonus := 0) -> void:
 	var earned := day * 2 + new_entries * 3 + tithes * 5 + bonus
 	meta.marks += earned
 	_save()
-	if net_role != "client" and not _testing() and FileAccess.file_exists(RUN_SAVE):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(RUN_SAVE))   # a run you died in is gone
+	_drop_run_file()   # a run you died in is gone (the host's; a friend's game keeps its own save)
 	_end_screen("%s\n\nDays: %d   New bestiary entries: %d   Marks earned: %d" % [reason, day, new_entries, earned])
 
 
@@ -1838,11 +1839,10 @@ func _load() -> void:
 		for k in meta:
 			meta[k] = c.get_value("meta", k, meta[k])
 
-const NET_FLAGS := ["--host", "--join", "--net-selfcheck", "--net-selfcheck-host", "--net-selfcheck-client", "--upnp-probe"]
+const NET_FLAGS := ["--host", "--join"]   # by hand; every --net-* flag (--net-selfcheck, a future --net-playtest) counts too
 
 func _net_mode() -> bool:
-	var a := OS.get_cmdline_user_args()
-	return NET_FLAGS.any(func(f): return f in a)
+	return Array(OS.get_cmdline_user_args()).any(func(f): return f in NET_FLAGS or f.begins_with("--net-"))
 
 func _testing() -> bool:
 	var a := OS.get_cmdline_user_args()
@@ -1858,8 +1858,9 @@ func _net_live() -> bool:
 func _me() -> int:
 	return multiplayer.get_unique_id() if net_role == "client" else 1
 
-func net_host(port := 7777, use_upnp := true) -> Dictionary:
-	var r: Dictionary = net.host(port, use_upnp)
+func net_host(port := 7777, ip := "") -> Dictionary:
+	# ip "" is this PC's Tailscale address; a test names 127.0.0.1
+	var r: Dictionary = net.host(port, ip)
 	if r.ok:
 		net_role = "host"
 	return r
@@ -1887,15 +1888,21 @@ func net_stop() -> void:
 
 
 func _leave(msg: String) -> void:
-	# a client cut off from the host (or refused, or leaving): back on its own, at the title
+	# a client cut off from the host (or refused, or leaving): back on its own, at the title. One that never got
+	# aboard (unreachable, full, another version) stays on the join screen with the reason instead.
 	if net_role != "client":
 		return
+	var aboard := joined
 	net.close()
 	net_role = ""
 	joined = false
 	players.clear()
 	interp.clear()
 	left_msg = msg
+	if not aboard:
+		if modal != null and modal.has_meta("join"):
+			_lobby_join(msg)
+		return
 	new_run()
 	say(msg)
 	if not _testing():
@@ -2012,6 +2019,12 @@ func _s_hello(v) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if net_role != "host" or players.has(id):
 		return
+	if not players.is_empty():
+		_c_refuse.rpc_id(id, "Your friend's game already has two players.")
+		get_tree().create_timer(1.0).timeout.connect(func():
+			if net.peer and multiplayer.get_peers().has(id):
+				net.peer.disconnect_peer(id))
+		return
 	if not v is int or v != PROTO:
 		_c_refuse.rpc_id(id, "Your friend's game is a different version (messages v%d, yours v%s). You both need the same build of The Tithe." % [PROTO, str(v) if v is int else "?"])
 		get_tree().create_timer(1.0).timeout.connect(func():
@@ -2021,6 +2034,8 @@ func _s_hello(v) -> void:
 	players[id] = _fresh_player()
 	_c_welcome.rpc_id(id, PROTO)
 	_send_snaps(0.0, id)   # a friend joining mid-run gets the run as it is
+	if modal != null and modal.has_meta("lobby"):
+		_lobby_start()   # the host was waiting on the code screen: the wait is over, and the world runs now anyway
 	say("Your friend is aboard.")
 
 
@@ -2281,10 +2296,30 @@ func _run_from_dict(d: Dictionary) -> void:
 	_carry_friends()
 
 
-func _save_run_file(path := RUN_SAVE, force := false) -> bool:
+func _run_path() -> String:
+	# the run save. Net test modes play against a scratch file, so their checks exercise the role guard itself
+	# and never the player's own save
+	return "user://run_nettest.json" if _net_mode() else RUN_SAVE
+
+
+func _run_file_allowed(path := "") -> bool:
+	# the one gate on writing, deleting or loading the run save. A friend's game never touches it: the run it plays is
+	# the host's, and the save on its own PC is its own run, kept for when it is alone again. The single-player checks
+	# never touch the real save.
 	if net_role == "client":
-		return false   # the run is the host's: a friend's game never writes it
-	if _testing() and not force:
+		return false
+	return (path if path != "" else _run_path()) != RUN_SAVE or not _testing()
+
+
+func _drop_run_file() -> void:
+	# deletes the run save (a death, New run); the guard is checked here, whoever calls
+	if _run_file_allowed() and FileAccess.file_exists(_run_path()):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(_run_path()))
+
+
+func _save_run_file(path := "") -> bool:
+	path = path if path != "" else _run_path()
+	if not _run_file_allowed(path):
 		return false
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
@@ -2293,8 +2328,9 @@ func _save_run_file(path := RUN_SAVE, force := false) -> bool:
 	return true
 
 
-func _load_run_file(path := RUN_SAVE) -> bool:
-	if not FileAccess.file_exists(path):
+func _load_run_file(path := "") -> bool:
+	path = path if path != "" else _run_path()
+	if not _run_file_allowed(path) or not FileAccess.file_exists(path):
 		return false
 	var d = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not d is Dictionary or not d.has("tiles") or d.tiles.is_empty():
@@ -2313,9 +2349,16 @@ func _menu() -> void:
 			[["Resume", _close_modal, false], ["Settings", _settings, false],
 			["Leave your friend's raft", _leave.bind("You left your friend's raft."), false], ["Quit", get_tree().quit, false]])
 		return
-	_modal("Adrift", "Day %d. Debt %d of 100.\n%s" % [day, debt, _pause_note()],
-		[["Resume", _close_modal, false], ["Save", _menu_save, false], ["Settings", _settings, false],
-		["Save and quit", _save_quit, false], ["Quit without saving", get_tree().quit, false]])
+	var b := [["Resume", _close_modal, false], ["Save", _menu_save, false]]
+	if net_role == "host":
+		b += [["Invite code", _lobby_code, false], ["Stop hosting", _stop_hosting, false]]
+	b += [["Settings", _settings, false], ["Save and quit", _save_quit, false], ["Quit without saving", get_tree().quit, false]]
+	_modal("Adrift", "Day %d. Debt %d of 100.\n%s" % [day, debt, _pause_note()], b)
+
+
+func _stop_hosting() -> void:
+	net_stop()   # the friend's game closes; this one plays on alone
+	_menu()
 
 
 func _pause_note() -> String:
@@ -2336,11 +2379,15 @@ func _save_quit() -> void:
 
 
 func _title(note := "") -> void:
+	if net_role == "host":
+		net_stop()   # back at the title, nobody is hosting (a client has already left: _leave brings it here)
 	at_title = true
 	var b := []
-	if FileAccess.file_exists(RUN_SAVE):
+	if FileAccess.file_exists(_run_path()):
 		b.append(["Continue", _title_continue, false])
 	b.append(["New run", _title_new, false])
+	b.append(["Host", _lobby_host, false])
+	b.append(["Join", _lobby_join, false])
 	b.append(["Settings", _settings, false])
 	b.append(["Quit", get_tree().quit, false])
 	_modal("The Tithe", ("" if note == "" else note + "\n\n") + "You wake on a pile of rubbish, and the sea feeds you.\n\nEverything it gives you is written down.", b, "set_collector")
@@ -2355,18 +2402,168 @@ func _title_continue() -> void:
 
 func _title_new() -> void:
 	at_title = false
-	if FileAccess.file_exists(RUN_SAVE):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(RUN_SAVE))
+	_drop_run_file()
 	_close_modal()
 	new_run()
 
 
 func _back() -> void:
-	# Settings is reached from the title and from the pause menu; go back to whichever it was
+	# Settings and the lobby are reached from the title and from the pause menu; go back to whichever it was.
+	# A join still under way is dropped; the title stops hosting by itself.
+	if net_role == "client" and not joined:
+		net.close()
+		net_role = ""
 	if at_title:
 		_title()
 	else:
 		_menu()
+
+
+# ---------- lobby: Host and Join on the title ----------
+# Its own screen (the join screen needs a text field), framed like the other menus and held in `modal`: so the world
+# waits (until a friend is aboard), the game keys stay off, and a friend's welcome closes it.
+
+const UNREACHABLE := "Could not reach your friend's game. Check the code against their screen, that their game is still hosting, and that Tailscale is running on both PCs."
+var host_ip := ""            # "" hosts on this PC's Tailscale address; tests and screenshots use 127.0.0.1
+var connect_wait := 10.0     # seconds a join may take before the join screen gives up (ENet's own wait is longer)
+var join_try := 0
+var lobby_code := ""         # what is typed in the join screen's field, kept while the screen is drawn again
+var lobby_err := ""          # the join screen's last error (read by the net test)
+
+
+func _lobby_host() -> void:
+	# Host on the title: carry on the saved run if there is one, else a new one (never deleting a save); then the code
+	var r := net_host(net.PORT, host_ip)
+	if r.ok and not _load_run_file():
+		new_run()
+	_lobby_code(r)
+
+
+func _lobby_code(r := {}) -> void:
+	# the code screen: from Host on the title (r is its result), or again from the pause menu while hosting
+	if r.is_empty():
+		r = {"ok": net_role == "host", "code": net.code, "message": "You are not hosting."}
+	if not r.ok:
+		_lobby_frame("Host", r.message, [["Try again", _lobby_host, false], ["Back", _back, false]])
+		return
+	var b := [["Copy", _lobby_copy.bind(r.code.to_upper()), false]]
+	if at_title:
+		b.append(["Start playing", _lobby_start, false])
+	b.append(["Back", _back, false])
+	_lobby_frame("Host", ("Waiting for a friend. Give them this code." if players.is_empty() else "Your friend is aboard. This is the code, if they need it again.")
+		+ "\nYour friend needs Tailscale, and this PC shared with them in Tailscale.", b, "lobby")
+	var l := _text(modal_box, r.code.to_upper(), false, 36, "f4d67a")
+	l.add_theme_font_size_override("font_size", 120)
+	modal_box.move_child(l, 1)
+
+
+func _lobby_frame(title: String, body: String, buttons: Array, kind := "") -> void:
+	# the lobby's screen, framed as the menus are: the sea dimmed, a panel, the title, a line or two, then the buttons
+	_close_modal()
+	modal = ColorRect.new()
+	modal.color = Color(0, 0, 0, 0.7)
+	modal.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	if kind != "":
+		modal.set_meta(kind, true)
+	add_child(modal)
+	var cc := CenterContainer.new()
+	cc.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	modal.add_child(cc)
+	var p := PanelContainer.new()
+	cc.add_child(p)
+	modal_box = VBoxContainer.new()
+	p.add_child(modal_box)
+	_text(modal_box, title, true, 72)
+	_text(modal_box, body).custom_minimum_size.x = 930
+	for b in buttons:
+		_btn(modal_box, b[0], b[1], b[2]).custom_minimum_size.y = 44.0   # tap targets of 44 px at least
+
+
+func _lobby_copy(c: String) -> void:
+	DisplayServer.clipboard_set(c)
+	for b in modal.find_children("*", "Button", true, false):
+		if b.text == "Copy":
+			b.text = "Copied"
+
+
+func _lobby_start() -> void:
+	at_title = false
+	_close_modal()
+
+
+func _lobby_join(err := "") -> void:
+	# the join screen: a field for the code, Connect and Back. While a join is under way the field and Connect wait,
+	# and Back gives up on it.
+	lobby_err = err
+	var busy := net_role == "client"
+	_lobby_frame("Join", "Connecting to your friend's game." if busy else "Type the code your friend's game shows.\nYou need Tailscale running, and your friend's PC shared with you in Tailscale.",
+		[["Connect", _lobby_connect, busy], ["Back", _back, false]], "join")
+	var le := LineEdit.new()
+	le.name = "code"
+	le.text = lobby_code
+	le.editable = not busy
+	le.custom_minimum_size.x = 640
+	le.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	le.add_theme_font_size_override("font_size", 72)
+	le.add_theme_color_override("font_color", Color("f4d67a"))
+	le.add_theme_color_override("font_uneditable_color", Color("66788a"))
+	le.add_theme_color_override("caret_color", Color("e89a3c"))
+	le.add_theme_color_override("selection_color", Color("1b5560"))
+	le.add_theme_stylebox_override("normal", _flat("0a0f14", "1b5560", 12))
+	le.add_theme_stylebox_override("read_only", _flat("0d2b33", "1b5560", 12))
+	var fsb := _flat("0a0f14", "e89a3c", 12)
+	fsb.draw_center = false   # the focus box is drawn over the normal one
+	le.add_theme_stylebox_override("focus", fsb)
+	le.text_changed.connect(_lobby_typed.bind(le))
+	le.text_submitted.connect(func(_t): _lobby_connect())
+	le.gui_input.connect(func(e: InputEvent):
+		# ESC in the field goes back at once (a LineEdit would otherwise only stop editing)
+		if e is InputEventKey and e.pressed and e.physical_keycode == KEY_ESCAPE:
+			le.accept_event()
+			_back.call_deferred())
+	modal_box.add_child(le)
+	modal_box.move_child(le, 2)
+	if err != "":
+		var l := _text(modal_box, err, false, 36, "e8552a")
+		l.custom_minimum_size.x = 930
+		modal_box.move_child(l, 3)
+	if busy:
+		get_viewport().gui_release_focus()   # the keys go to the screen (ESC, Back), not to a field that waits
+	else:
+		le.grab_focus()
+		le.caret_column = le.text.length()
+
+
+func _lobby_typed(t: String, le: LineEdit) -> void:
+	# hex only, upper case, 12 at most: anything else typed or pasted simply does not appear
+	var c := ""
+	for ch in t.to_upper():
+		if ch in "0123456789ABCDEF":
+			c += ch
+	c = c.substr(0, 12)
+	if c != t:
+		var at := le.caret_column - (t.length() - c.length())
+		le.text = c
+		le.caret_column = clampi(at, 0, c.length())
+	lobby_code = c
+
+
+func _lobby_connect() -> void:
+	var le = modal.find_child("code", true, false) if modal != null else null
+	if le:
+		_lobby_typed(le.text, le)   # a LineEdit reports typing at the end of the frame: take the field as it is now
+	if lobby_code.length() != 12:
+		_lobby_join("A code is 12 characters, 0 to 9 and A to F. This one has %d." % lobby_code.length())
+		return
+	if not net_join(lobby_code):
+		_lobby_join("That is not a code a game could have made. Check it against your friend's screen.")
+		return
+	join_try += 1
+	var t := join_try
+	get_tree().create_timer(connect_wait).timeout.connect(func():
+		if t == join_try and net_role == "client" and not joined:
+			_leave(UNREACHABLE))
+	_lobby_join()
 
 
 func _settings() -> void:
@@ -4114,7 +4311,8 @@ func _selfcheck() -> void:
 	assert(taken.size() == 1 and taken[0].l == "Kelp Eel" and taken[0].a == 2.0 and typeof(taken[0].n) == TYPE_INT)
 	# and through a real file on disk (a scratch file, never the player's save)
 	var scratch := "user://run_selfcheck.json"
-	assert(_save_run_file(scratch, true))
+	assert(_save_run_file(scratch))
+	assert(not _run_file_allowed())   # the checks never touch the player's own save
 	tiles.clear()
 	assert(_load_run_file(scratch) and tiles.size() == n_tiles and res.plank == plank_was)
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(scratch))
@@ -4202,6 +4400,22 @@ func _shot(path: String) -> void:
 			_menu()
 		"title":
 			_title()
+		"lobby_host":
+			# a placeholder code (127.0.0.1, port 7777), and no port is opened
+			_title()
+			_lobby_code({"ok": true, "code": net.code_for("127.0.0.1", net.PORT)})
+		"lobby_notailscale":
+			_title()
+			_lobby_code({"ok": false, "message": net.NO_TAILSCALE})
+		"lobby_join":
+			_title()
+			lobby_code = "7F00"
+			_lobby_join()
+		"lobby_join_bad":
+			_title()
+			lobby_code = "7F0000011E"
+			_lobby_join()
+			_lobby_connect()
 		"bare":
 			# a clean engine frame for mockups: no panel, log or guide
 			meta.guided = true
