@@ -228,6 +228,13 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - T2: `pirate_bald_player` in `EXTRA_SPRITES`, assert added, `.import` created. `--import` also created an `.import` for the unused `pirate_player.png`; left untracked.
 - Self-check: `SELFCHECK OK, died on day 2`, no script errors. Save hashes unchanged.
 
+### Helm: PASS (2026-11-26)
+
+- Built by an Opus sub-agent, diff reviewed and applied to `multiplayer`. `helm` is one plain variable (per player in T4); `at_rudder()` reach is under 1.5 tiles. Guards: `_unhandled_input` and `_btn`.
+- The `port`/`starboard` key actions are gone; steering follows the walk-left/right bindings.
+- Checks run by the lead: `SELFCHECK OK, died on day 2`, no script errors; removing the input guard fails the assert "acted from the helm"; `--playtest 300` ISSUE kinds station-button, station-click (baseline set). Save hashes unchanged.
+- Not covered: the playtest bot never reaches the helm; nothing on the raft shows you are at it (log lines only); not tried by hand in the real window.
+
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 
 Reviewer findings are numbered as the reviewer reported them. Disposition:

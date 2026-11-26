@@ -10,10 +10,9 @@ const DAY_LEN := 150.0
 const NIGHT_LEN := 75.0
 const RUN_SAVE := "user://run.json"
 const KEYS_DEFAULT := {"up": KEY_W, "down": KEY_S, "left": KEY_A, "right": KEY_D, "act": KEY_F, "strike": KEY_SPACE,
-	"repel": KEY_E, "port": KEY_LEFT, "starboard": KEY_RIGHT, "bestiary": KEY_J, "mute": KEY_M, "workshop": KEY_B}
-const KEY_LABELS := {"up": "Walk up", "down": "Walk down", "left": "Walk left", "right": "Walk right",
-	"act": "Grab / cast", "strike": "Strike", "repel": "Drive it off", "port": "Steer to port (left)",
-	"starboard": "Steer to starboard (right)", "bestiary": "Bestiary", "mute": "Mute", "workshop": "Workshop"}
+	"repel": KEY_E, "bestiary": KEY_J, "mute": KEY_M, "workshop": KEY_B}
+const KEY_LABELS := {"up": "Walk up", "down": "Walk down", "left": "Walk left / port", "right": "Walk right / starboard",
+	"act": "Grab / cast", "strike": "Strike", "repel": "Drive off / helm", "bestiary": "Bestiary", "mute": "Mute", "workshop": "Workshop"}
 const SPOIL := 240.0                  # seconds before raw catch turns
 # Same colours as art/tithe.px.js plus the lit and shadowed tones the lighting lands on.
 const PAL := ["0a0f14", "0d2b33", "123c45", "1b5560", "4fd0d0", "a8f0e8", "2a1c18", "4a3026", "6e4a34",
@@ -90,6 +89,7 @@ var pending := ""
 var gnaw = null            # {"c": Vector2i, "t": float, "hits": int, "biting": bool}
 var gnaw_t := 300.0         # seconds until the first visit from beneath (5 minutes): time to build a raft first
 var build := ""
+var helm := false          # at the rudder, steering; not saved (one per player once there are two)
 var lines := PackedStringArray()
 var new_entries := 0
 var alive := true
@@ -408,6 +408,7 @@ func new_run() -> void:
 	tithes = 0
 	taken.clear()
 	station = null
+	helm = false
 	clock = 0.0
 	run_t = 0.0
 	day = 1
@@ -683,6 +684,8 @@ func _tick(dt: float) -> void:
 	if held("down"): v += Vector2(1, 1)
 	if held("left"): v += Vector2(-0.5, 0.5)
 	if held("right"): v += Vector2(0.5, -0.5)
+	if helm:
+		v = Vector2.ZERO   # at the helm A and D steer (below); the player stays put
 	if v != Vector2.ZERO:
 		walk_t += dt
 		var sx: float = v.x - v.y   # screen-horizontal component of the walk
@@ -704,10 +707,14 @@ func _tick(dt: float) -> void:
 		walk_amp = move_toward(walk_amp, 1.0 if v != Vector2.ZERO else 0.0, dt / (0.12 if v != Vector2.ZERO else 0.2))
 
 	# the raft: adrift on a wandering current until it has a sail and a rudder
+	# steered only from the helm
+	if helm and not at_rudder():
+		helm = false
+		say("Nothing left to steer with. You let go of the helm.")
 	var turn := 0.0
-	if can_steer():
-		if held("port"): turn -= 1.0
-		if held("starboard"): turn += 1.0
+	if helm:
+		if held("left"): turn -= 1.0
+		if held("right"): turn += 1.0
 	_steer(dt, turn)
 	_sea(dt)
 	if not alive:
@@ -1165,6 +1172,8 @@ func _unhandled_input(e: InputEvent) -> void:
 				return
 	if modal != null or not alive:
 		return
+	if helm and not (key_down and e.physical_keycode in [KEY_ESCAPE, K("repel"), K("mute")]):
+		return   # at the helm: only the menu, mute, and the key that lets go
 	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
 		_click(uniso(e.position / SCALE))
 	elif key_down:
@@ -1315,7 +1324,7 @@ func _place(c: Vector2i) -> void:
 	pay(cost)
 	sfx("build")
 	if build in ["sail", "rudder"] and can_steer():
-		say("The raft answers the rudder. {port} and {starboard} steer.")
+		say("The raft answers the rudder. Stand by it and press {repel} to take the helm.")
 
 
 func _cast() -> void:
@@ -1359,15 +1368,37 @@ func _strike() -> void:
 
 
 func _repel() -> void:
-	if gnaw == null:
-		return
-	if pos.distance_to(Vector2(gnaw.c)) > 1.8:
+	# the repel key: drive off what is gnawing within reach first; otherwise take or leave the helm
+	if gnaw != null and pos.distance_to(Vector2(gnaw.c)) <= 1.8:
+		gnaw.hits += 1
+		sfx("repel", 0.6)
+		if gnaw.hits >= 3:
+			_drive_off("It sinks away. It will remember the raft.")
+	elif helm:
+		helm = false
+		say("You let go of the helm.")
+	elif at_rudder():
+		helm = true
+		station = null
+		build = ""
+		if fish_state != 0:
+			fish_state = 0
+			say("You reel in.")
+		dirty = true
+		say("You take the helm. {left} steers to port, {right} to starboard. {repel} lets go.")
+	elif gnaw != null:
 		say("Get closer to where it is chewing.")
-		return
-	gnaw.hits += 1
-	sfx("repel", 0.6)
-	if gnaw.hits >= 3:
-		_drive_off("It sinks away. It will remember the raft.")
+	elif can_steer():
+		say("Stand by the rudder and press {repel} to take the helm.")
+
+
+func at_rudder() -> bool:
+	# the helm: a sail up, and a rudder on your tile or one of the eight around it
+	if can_steer():
+		for c in tiles:
+			if tiles[c].s == "rudder" and pos.distance_to(Vector2(c)) < 1.5:
+				return true
+	return false
 
 
 func _take(id: String) -> bool:
@@ -1561,6 +1592,7 @@ func _pay_self() -> void:
 
 func _end(reason: String, bonus := 0) -> void:
 	alive = false
+	helm = false
 	sfx("death", 1.5)
 	var earned := day * 2 + new_entries * 3 + tithes * 5 + bonus
 	meta.marks += earned
@@ -1699,6 +1731,7 @@ func _run_from_dict(d: Dictionary) -> void:
 	gnaw = null
 	fish_state = 0
 	build = ""
+	helm = false
 	was_night = is_night()
 	alive = true
 	dirty = true
@@ -1937,7 +1970,8 @@ func _btn(parent: Node, text: String, cb: Callable, disabled := false, tip := ""
 	if wrap:
 		b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	if cb.is_valid():
-		b.pressed.connect(cb)
+		# at the helm only a modal's buttons (menu, settings, the tithe) work
+		b.pressed.connect(func(): if not helm or modal != null: cb.call())
 	b.pressed.connect(sfx.bind("ui_click", 0.6))
 	parent.add_child(b)
 	return b
@@ -2103,7 +2137,7 @@ func _rebuild() -> void:
 	for id in D.RECIPES:
 		_recipe_row(mk, id, false)
 	_text(mk, "Plank and rope are made in the tray, bottom left. The rest are made at their station: click it on the raft. {workshop} opens the Workshop, where everything you can build is.".format(keymap()), false, 36, "66788a")
-	_text(mk, "{walk} walk. No rod: {act} grabs salvage within reach. With a rod: click salvage to hook it, aim and press {act} to cast, {strike} to strike. {repel} drives off what is under the raft. {port} and {starboard} steer with a sail and rudder. On the compass: bright pip the lighthouse, pale pip a wreck, dark pip fog. ESC for the menu.".format(keymap()))
+	_text(mk, "{walk} walk. No rod: {act} grabs salvage within reach. With a rod: click salvage to hook it, aim and press {act} to cast, {strike} to strike. {repel} drives off what is under the raft. With a sail and a rudder, {repel} by the rudder takes the helm: {left} steers to port, {right} to starboard, and you can do nothing else until {repel} lets go. On the compass: bright pip the lighthouse, pale pip a wreck, dark pip fog. ESC for the menu.".format(keymap()))
 
 	# the tray: what is made by hand, and what you are placing
 	_clear(tray)
@@ -2223,7 +2257,7 @@ func _ws_info(id: String) -> Dictionary:
 		var b: Dictionary = D.BUILD[id]
 		o.n = b.n
 		o.cost = b.cost
-		o.d = b.d
+		o.d = b.d.format(keymap())   # descriptions may name keys, like say()
 		var tags := PackedStringArray()
 		if b.get("w", 1) > 1: tags.append("Weight %d (raft load %d of %d)" % [b.w, weight, buoy])
 		if b.get("steam", 0) != 0: tags.append("Steam %+d" % b.steam)
@@ -3401,8 +3435,50 @@ func _selfcheck() -> void:
 	tiles[Vector2i(0, 1)].s = "rudder"
 	_steer(1.0, 1.0)
 	assert(heading > h0 + 0.5 and drift.length() > 1.2)
-	tiles[Vector2i(0, 0)].s = ""
+	# the helm: the repel key by the rudder takes it; there A and D steer and nothing else works
+	var press := func(k: Key, down: bool):
+		var ke := InputEventKey.new()
+		ke.physical_keycode = k
+		ke.pressed = down
+		Input.parse_input_event(ke)
+		Input.flush_buffered_events()   # held() reads the real key state
+	gnaw = null
+	pos = Vector2(0, 4)
+	_repel()
+	assert(not helm, "took the helm from across the raft")
+	pos = Vector2(0, 0)   # beside the rudder at (0, 1)
+	fish_state = 1
+	build = "tile"
+	press.call(K("repel"), true)
+	press.call(K("repel"), false)
+	assert(helm and fish_state == 0 and build == "", "the repel key by the rudder did not take the helm")
+	h0 = heading
+	press.call(K("up"), true)
+	press.call(K("right"), true)
+	_tick(0.5)
+	press.call(K("up"), false)
+	press.call(K("right"), false)
+	assert(pos == Vector2(0, 0) and heading > h0 + 0.3, "at the helm W walked or D did not steer")
+	res.wood = 2
+	_rebuild()
+	tray.find_child("make_plank", true, false).emit_signal("pressed")
+	press.call(K("workshop"), true)
+	press.call(K("workshop"), false)
+	assert(res.wood == 2 and modal == null, "acted from the helm")
+	gnaw = {"c": Vector2i(0, 0), "t": 0.0, "hits": 0, "biting": false}
+	_repel()
+	assert(helm and gnaw.hits == 1, "the repel key at the helm did not drive off the gnawing first")
+	gnaw = null
+	_repel()
+	assert(not helm, "the repel key did not leave the helm")
+	_repel()
+	assert(helm)
 	tiles[Vector2i(0, 1)].s = ""
+	_tick(0.01)
+	assert(not helm, "kept the helm with no rudder")
+	res.wood = 0
+	taken.clear()   # the ticks above charged for the machines
+	tiles[Vector2i(0, 0)].s = ""
 	# a saved run comes back the same after a trip through JSON
 	hold.append({"id": "eel", "age": 12.0})
 	add_debt(2.0, "Kelp Eel")

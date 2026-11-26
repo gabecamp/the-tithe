@@ -103,7 +103,7 @@ const BUILD := {
 	"chute": {"n": "Offering chute", "cat": "Defence", "cost": {"plank": 2, "bone": 2}, "debt": 0.1, "d": "Needs an altar. Spoiled catch is offered for you."},
 
 	"sail": {"n": "Patchwork sail", "cat": "Signals", "cost": {"plank": 2, "rope": 3}, "debt": 0.1, "d": "You travel half again as fast. With a rudder, you can steer."},
-	"rudder": {"n": "Rudder", "cat": "Signals", "cost": {"plank": 2, "plate": 1, "rope": 1}, "debt": 0.1, "d": "With a sail, lets you steer: LEFT and RIGHT arrows."},
+	"rudder": {"n": "Rudder", "cat": "Signals", "cost": {"plank": 2, "plate": 1, "rope": 1}, "debt": 0.1, "d": "With a sail, lets you steer: stand by it and press {repel} to take the helm, then {left} and {right} turn the raft."},
 	"sonar": {"n": "Sonar", "cat": "Signals", "cost": {"plate": 2, "wire": 3, "glass": 1}, "w": 2, "pow": -2, "debt": 0.3, "d": "Names what bites. Warns sooner of what rises."},
 	"radio": {"n": "Radio", "cat": "Signals", "cost": {"wire": 2, "plate": 1, "glass": 1}, "pow": -1, "debt": 0.3, "d": "Sometimes someone answers. Sometimes it is not someone."},
 
