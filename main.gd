@@ -26,7 +26,7 @@ const LIGHT := {"lantern": [Color(1.0, 0.72, 0.30), 130.0], "grill": [Color(1.0,
 	"smelter": [Color(1.0, 0.5, 0.2), 70.0], "choir": [Color(0.9, 0.25, 0.55), 100.0],
 	"shockhull": [Color(0.3, 0.9, 1.0), 80.0], "battery": [Color(0.2, 0.7, 0.75), 40.0]}
 const TILE_VARIANTS := {"junk": 3, "plank": 4, "hull": 2}
-const EXTRA_SPRITES := ["player", "wood", "weed", "scrap", "bottle", "crate", "lighthouse"]
+const EXTRA_SPRITES := ["player", "pirate_bald_player", "wood", "weed", "scrap", "bottle", "crate", "lighthouse"]
 
 var world: Node2D
 var tex := {}
@@ -2107,7 +2107,10 @@ func _rebuild() -> void:
 
 	# the tray: what is made by hand, and what you are placing
 	_clear(tray)
-	_text(tray, "By hand", true).autowrap_mode = TextServer.AUTOWRAP_OFF
+	var by_hand := _text(tray, "By hand", true)
+	by_hand.autowrap_mode = TextServer.AUTOWRAP_OFF
+	by_hand.custom_minimum_size.x = 170.0    # set right, clear of the left corner's tentacles
+	by_hand.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	for id in D.RECIPES:
 		var r: Dictionary = D.RECIPES[id]
 		if r.at == "":
@@ -2839,16 +2842,16 @@ func _draw_border() -> void:
 const TRAY_S := 0.36    # the tray frame's scale: 1376 x 768 art cut into corners, plain rail and one centre ornament
 const TF_W := 1376.0
 const TF_H := 768.0
-const TF_CORNER_W := 440.0
+const TF_CORNER_W := 440.0  # the right corners
 const TF_CORNER_H := 300.0
+const TF_TL := Vector2(535.0, 570.0)   # the left corners: x where their rail starts, y how far their tentacle tips reach
+const TF_BL := Vector2(500.0, 520.0)   # (the rail is drawn over the stone in between, so the tips are not cut)
 const TF_OPEN_L := 160.0
 const TF_OPEN_R := 150.0
 const TF_OPEN_T := 150.0
 const TF_OPEN_B := 138.0
-const TF_ORN_X := 520.0     # the top rail's centre ornament, in the art
-const TF_ORN_W := 360.0
-const TF_ORN_BX := 500.0    # the bottom rail's
-const TF_ORN_BW := 370.0
+const TF_ORN := Rect2(540.0, 31.0, 340.0, 121.0)     # the top rail's centre ornament, in the art: only the rail's rows, clear of the top-left tips
+const TF_ORN_B := Rect2(518.0, 468.0, 352.0, 300.0)  # the bottom rail's, clear of the bottom-left tip
 const TF_EYES := [Vector2(1285.0, 92.0), Vector2(92.0, 672.0)]   # the two big eyes that blink: top right, bottom left
 const TF_EYE_R := 31.0
 
@@ -2865,18 +2868,18 @@ func _draw_tray_frame() -> void:
 	var ch := TF_CORNER_H
 	var cws := cw * s
 	var chs := ch * s
-	var mid := sz.x - 2.0 * cws
-	if mid > 0.0:
-		_tray_rail(t, cws, 0.0, mid, chs, 0.0, TF_ORN_X, TF_ORN_W, 884.0, 76.0)
-		_tray_rail(t, cws, sz.y - chs, mid, chs, TF_H - ch, TF_ORN_BX, TF_ORN_BW, 880.0, 100.0)
+	# corners first, then the rails over them
+	tray_fx.draw_texture_rect_region(t, Rect2(0, 0, TF_TL.y * s, chs), Rect2(0, 0, TF_TL.y, ch))
+	tray_fx.draw_texture_rect_region(t, Rect2(sz.x - cws, 0, cws, chs), Rect2(TF_W - cw, 0, cw, ch))
+	tray_fx.draw_texture_rect_region(t, Rect2(0, sz.y - chs, TF_BL.y * s, chs), Rect2(0, TF_H - ch, TF_BL.y, ch))
+	tray_fx.draw_texture_rect_region(t, Rect2(sz.x - cws, sz.y - chs, cws, chs), Rect2(TF_W - cw, TF_H - ch, cw, ch))
 	var gap := sz.y - 2.0 * chs
 	if gap > 0.0:    # taller than the two corners: stretch their last rows across the difference
 		tray_fx.draw_texture_rect_region(t, Rect2(0, chs, cws, gap), Rect2(0, ch - 4.0, cw, 4.0))
 		tray_fx.draw_texture_rect_region(t, Rect2(sz.x - cws, chs, cws, gap), Rect2(TF_W - cw, ch - 4.0, cw, 4.0))
-	tray_fx.draw_texture_rect_region(t, Rect2(0, 0, cws, chs), Rect2(0, 0, cw, ch))
-	tray_fx.draw_texture_rect_region(t, Rect2(sz.x - cws, 0, cws, chs), Rect2(TF_W - cw, 0, cw, ch))
-	tray_fx.draw_texture_rect_region(t, Rect2(0, sz.y - chs, cws, chs), Rect2(0, TF_H - ch, cw, ch))
-	tray_fx.draw_texture_rect_region(t, Rect2(sz.x - cws, sz.y - chs, cws, chs), Rect2(TF_W - cw, TF_H - ch, cw, ch))
+	if sz.x - cws - TF_TL.x * s > 0.0:
+		_tray_rail(t, TF_TL.x * s, 0.0, sz.x - cws - TF_TL.x * s, chs, 0.0, TF_ORN, 868.0, 76.0)
+		_tray_rail(t, TF_BL.x * s, sz.y - chs, sz.x - cws - TF_BL.x * s, chs, TF_H - ch, TF_ORN_B, 862.0, 78.0)
 	var k := 0.0 if blink_left <= 0.0 else sin(PI * (1.0 - blink_left / 0.2))
 	if k <= 0.0:
 		return
@@ -2891,15 +2894,15 @@ func _draw_tray_frame() -> void:
 		tray_fx.draw_colored_polygon(pts, BORDER_LID)
 
 
-func _tray_rail(t: Texture2D, x: float, y: float, w: float, h: float, src_y: float, orn_x: float, orn_w: float, tile_x: float, tile_w: float) -> void:
+func _tray_rail(t: Texture2D, x: float, y: float, w: float, h: float, src_y: float, orn: Rect2, tile_x: float, tile_w: float) -> void:
 	# one rail: a centre ornament when there is room for it, plain stone tiles out to both sides
 	var s := TRAY_S
-	var ow := orn_w * s
+	var ow := orn.size.x * s
 	var has_orn := w >= ow + 2.0 * tile_w * s
 	var left_end := x + w * 0.5 - (ow * 0.5 if has_orn else 0.0)
 	var right_start := x + w * 0.5 + (ow * 0.5 if has_orn else 0.0)
 	if has_orn:
-		tray_fx.draw_texture_rect_region(t, Rect2(left_end, y, ow, h), Rect2(orn_x, src_y, orn_w, TF_CORNER_H))
+		tray_fx.draw_texture_rect_region(t, Rect2(left_end, y + (orn.position.y - src_y) * s, ow, orn.size.y * s), orn)
 	var tw := tile_w * s
 	var px := x
 	while px < left_end - 0.5:
@@ -3259,6 +3262,7 @@ func _selfcheck() -> void:
 	assert(run_t == t_run and clock == t_clock and hunger == t_hunger and gnaw_t == t_gnaw, "the game ran while the workshop was open")
 	_close_modal()
 	assert(tex.has("gen:boiler.png"), "generated art did not load")
+	assert(tex.has("pirate_bald_player"), "second avatar did not load")
 	assert(uniso(iso(Vector2(3, -2))).is_equal_approx(Vector2(3, -2)))
 	for id in D.BUILD:
 		assert(D.BUILD[id].cat in D.CATS)

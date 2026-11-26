@@ -207,12 +207,26 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - **`--net-selfcheck`** is the parent mode that starts the host and client processes; it is part of `_testing()` too.
 - **Loopback vs router.** The two-process test connects with `code_for("127.0.0.1", port)`. The router/UPnP probe is a separate one-off that removes its mapping.
 
+### Added by the user, not in the original plan: the helm (2026-11-26)
+
+- Steering only from the rudder: stand by it, press the repel key (E) to take the helm, press again to leave. A/D turn, W/S do nothing. While at the helm the player can do nothing else (menu and mute still work).
+- User's picks (all yes): E drives off a gnawing creature first when it is within reach; A/D turn and W/S idle; arrow-key steering is removed; a sail is still required.
+- Effect on the plan: single player changes on purpose here, so AC6 is judged with the helm included. In T4, helm state is per player.
+
 ### Checkpoint 0: PASS (2026-11-26)
 
 - Git: `the-tithe` is a repo. `main` at `0a110c0`, baseline `4036461`, was clean and tracking `origin/main`. (The "not a git repo" report was about the parent `Downloads` folder.) Branch `multiplayer` created from `0a110c0`.
 - Baselines: `plans/baseline/selfcheck_{1,2,3}.txt` (all `SELFCHECK OK, died on day 2`, exit 0) and `playtest_{1,2}.txt` (`--playtest 300`; run 1 ISSUE kinds station-button, station-click; run 2 station-button).
 - `TheTithe.tmp*`: absent from `TheTithe-build` and `Downloads`.
 - User save backup: `C:\Users\Gabe\Downloads\the-tithe-userdata-backup-2026-11-26`. sha256 `run.json` `62d51c61b17486742a32e168d9f3e89f54ea2f8591ffd8ebc2415ec9b906833a`, `tithe.cfg` `22bfcda7d1ce1cfbcde613150aa55a45015fda73a8ddaab81fd7bbf1df5bb42c`. Unchanged after the baseline runs; re-check after every checkpoint.
+
+### Checkpoint 1: PASS (2026-11-26)
+
+- T1: "By hand" label right-aligned in a 170 px box, left corners drawn out to the tentacle tips with rails over them, ornament and tile windows moved off the tentacle slivers. `TF_OPEN_*` unchanged. Coded by an Opus sub-agent (Fable needs paid usage credits).
+- AC7: checked on a 1920x1080 `--shot ... salvage` crop: label clear, no cut tip seen. Breaking change `TF_OPEN_L := 0` puts the label on the tentacles; reverted.
+- Known leftover: on each side, where top and bottom corners meet, 168 rows of art are skipped and a faint flat join shows on tentacle bodies at 5x zoom (not on tips). Removing it needs a 276 px tray or an art edit; not done. The "Placing: ..." tray state was not rendered and may reach the right panel.
+- T2: `pirate_bald_player` in `EXTRA_SPRITES`, assert added, `.import` created. `--import` also created an `.import` for the unused `pirate_player.png`; left untracked.
+- Self-check: `SELFCHECK OK, died on day 2`, no script errors. Save hashes unchanged.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 
