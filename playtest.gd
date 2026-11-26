@@ -6,6 +6,7 @@ extends Node
 # rods and everything built through the Workshop (B: category, entry, then its button).
 # Godot applies injected input on the next frame, so every effect is checked one tick later.
 # Problems print as "ISSUE [...]" once each; a summary prints at the end.
+# --net-playtest (nettest.gd) runs one of these bots in a host's game and one in a friend's, on one shared raft.
 
 var g                      # the game (main.gd)
 var t := 0.0
@@ -16,7 +17,7 @@ var think := 0.0
 var issues := {}
 var stats := {"runs": 0, "ends": [], "catches": 0, "misses": 0, "tiles_max": 0, "built": {}, "crafted": {}, "max_day": 0,
 	"hook_clicks": 0, "hooked": 0, "casts": 0, "cast_fail": 0, "strikes": 0, "repels": 0, "grabs": 0, "tithes": 0, "unlocks": 0,
-	"debt_peak": 0.0, "hook_why": {}, "low_food": 0, "low_water": 0}
+	"debt_peak": 0.0, "hook_why": {}, "low_food": 0, "low_water": 0, "made": {}}
 var held := {}
 var stuck_t := 0.0
 var last_pos := Vector2.ZERO
@@ -28,6 +29,11 @@ var ws_goal := ""          # what the bot opened the Workshop for: a build id or
 var tree_seen := false     # it looks at the tree view once
 var station_miss := {}     # station cell -> clicks that did not open it
 var checks := []
+# --net-playtest (nettest.gd starts one bot in each game): "host" or "client". A client's bot waits for the host's word
+# (two snapshots) after each move, as a player waits to see what they did; it never quits the game itself.
+var net := ""
+var wait_seq := 0
+var issue_lines := []
 
 
 func _ready() -> void:
@@ -44,7 +50,8 @@ func _ready() -> void:
 func issue(kind: String, msg: String) -> void:
 	if not issues.has(kind):
 		issues[kind] = 0
-		print("ISSUE [%s] t=%.0f day %d: %s" % [kind, t, g.day, msg])
+		issue_lines.append("ISSUE [%s] t=%.0f day %d: %s" % [kind, t, g.day, msg])
+		print(issue_lines[-1])
 	issues[kind] += 1
 
 
@@ -137,6 +144,10 @@ func _process(dt: float) -> void:
 	think -= dt
 	if think > 0.0:
 		return
+	if net == "client":
+		if g.snap_seq < wait_seq:
+			return
+		wait_seq = g.snap_seq + 2
 	think = 0.15
 	var due := checks.duplicate()
 	checks.clear()
@@ -231,6 +242,9 @@ func workshop(m: Node) -> void:
 			issue("workshop-row", "no row for " + ws_goal)
 			ws_goal = ""
 	else:
+		if net != "" and g._ws_info(ws_goal).state != "ready":
+			ws_goal = ""   # the friend spent the stock (or made the rod) first: nothing wrong with the button
+			return
 		if not hit(m, "ws_act"):
 			issue("build-button", "the Workshop has no working button for %s (%s)" % [ws_goal, g._ws_info(ws_goal).state])
 			if not ws_goal.begins_with("rod"):
@@ -244,10 +258,14 @@ func craft(r: String) -> bool:
 	if not g.afford(rec.cost) or not g.station_up(rec.at):
 		return false
 	if rec.at == "":
+		var c0: int = g.sfx_counts.get("craft", 0)   # a make sounds once, and only to whoever made it
 		if not hit(g.tray, "make_" + r):
 			issue("tray-button", "no working tray button for " + r)
 			return false
 		stats.crafted[r] = stats.crafted.get(r, 0) + 1
+		checks.append(func():
+			if g.sfx_counts.get("craft", 0) > c0:
+				stats.made[r] = stats.made.get(r, 0) + 1)
 		return true
 	if g.station != null:
 		if g.tiles[g.station].s != rec.at:
@@ -292,6 +310,8 @@ func play() -> void:
 			if b.text == "Offer" and not b.disabled:
 				b.emit_signal("pressed")
 				return
+	if net != "" and not stats.made.has("plank") and craft("plank"):
+		return   # with a friend the stock is shared: each bot makes its own plank, whatever the other has made
 	# the thing beneath: walk there and drive it off
 	if g.gnaw != null:
 		var target: Vector2 = Vector2(g.gnaw.c)
@@ -493,4 +513,5 @@ func finish() -> void:
 			never.append(n)
 	print("sounds never fired %s; loops playing %s" % [never, g.amb.keys()])
 	print("issues: %s" % [issues])
-	get_tree().quit()
+	if net == "":
+		get_tree().quit()

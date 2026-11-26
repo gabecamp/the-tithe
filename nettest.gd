@@ -11,6 +11,13 @@ extends Node
 #                              waits on the code screen, then the pause menu's code and Stop hosting
 #   --net-lobby-client C       child: Join on the title, types C into the field and presses Connect; then, aboard,
 #                              New run, Save and Save and quit, which must leave the host's save as it was
+#   --net-acts-host / --net-acts-client C   the third pair of --net-selfcheck: the client's every other action (a wrong
+#                              message version on the Join screen first), the helm both ways, the tithe with a friend
+#                              aboard, and a silent drop and rejoin
+#   --net-playtest             parent: a host and a client process over loopback, each with a playtest.gd bot for
+#                              PT_SECS game-seconds; then the host stops the world and both report their stock.
+#                              Prints the bots' ISSUE lines, both stocks, and NETPLAYTEST OK or NETPLAYTEST FAIL: <check>
+#   --net-playtest-host / --net-playtest-client C   its children
 #   --host / --join C          by hand: a real two-player run (host on Tailscale and print the code, or join a code)
 # Every net mode saves the run to a scratch file (main.gd _run_path), never user://run.json.
 
@@ -24,6 +31,23 @@ const REPORT_BY := 30000     # ms; a child reports by then whatever happened
 const QUIT_AT := 60000       # ms; a child quits by itself even if nobody kills it
 const SETTLE := 1500         # ms after the last action before the state is compared
 const BAD_SENT := 9          # bad messages the client sends; the host must refuse every one
+const PT_HOST_FILE := "user://net_pt_host.txt"
+const PT_CLIENT_FILE := "user://net_pt_client.txt"
+const PT_SECS := 120.0       # game-seconds each bot plays (at the bot's time scale of 4: about 30 s)
+const PT_REPORT := 75000     # ms; the host stops the world by then even if the client's bot has not finished
+const PT_WAIT := 100000      # ms the parent waits for the pair
+const PT_OK_KINDS := ["station-button", "station-click"]   # the single-player baseline's ISSUE kinds
+const AHOST_FILE := "user://net_acts_host.txt"
+const ACLIENT_FILE := "user://net_acts_client.txt"
+const ACTS_WAIT := 120000    # ms the parent waits for the third pair
+const STEP_WAIT := 5000      # ms a step of the client's turn may take before it counts as failed
+# the third pair's client turn, in order (see _do, _until, _value); each name without a leading _ is a check
+const A_ORDER := ["_title", "version_mismatch_shown", "joined_after_mismatch", "welcome_kept", "_rigged", "drink", "eat",
+	"offer", "chum", "bait_cycle", "render", "book", "station_opens", "station_make", "_ws_open", "_ws_tackle", "_ws_rod1",
+	"ws_rod", "_ws_gland", "ws_gland", "_ws_close", "cast_aim", "strike_as_seen", "hook_click", "helm_take", "_helm_hold",
+	"helm_steer", "helm_release", "helm_refused", "tithe_told", "tithe_paid_seen", "crash_rejoin"]
+const BENCH := Vector2i(1, 0)
+const AIM := Vector2(3.0, 3.6)   # open water below the rudder tile, where the friend stands
 
 const Net := preload("res://net.gd")
 
@@ -57,6 +81,18 @@ var join_t := -1
 var pos0 := Vector2.ZERO
 var moved := false
 var rb0 := [0, 0]           # side-panel rebuilds and snapshots seen when the client goes idle
+var quit_at := QUIT_AT
+# net play test
+var bot: Node = null
+var seen := []               # host: salvage seen on a line (hooked by a click), each counted once
+var hooks := {}              # host: peer id -> salvage they hooked by a click
+# third pair
+var si := -1                 # the step under way (A_ORDER on the client, H_ORDER on the host)
+var v0 = null                # a value a step noted before it acted
+var bit := false             # host: the friend's rigged bite is out
+var hello_saved := []        # client: the game's own hello, while a wrong-version one stands in
+var bad_hello := Callable()
+var old_peer = null          # client: the connection that "crashed", kept so it never closes cleanly
 
 
 func _ready() -> void:
@@ -68,6 +104,36 @@ func _ready() -> void:
 		shots = _arg(a, "--net-shots")
 	if "--net-selfcheck" in a:
 		_parent()
+	elif "--net-acts-host" in a:
+		Engine.max_fps = 60
+		role = "ahost"
+		quit_at = ACTS_WAIT
+		g.meta.unlocks = []
+		g.new_run()
+		res = g.net_host(Net.PORT, "127.0.0.1")
+		_write(AHOST_FILE, {"done": not res.ok, "ok": res.ok, "code": res.code})
+	elif "--net-acts-client" in a:
+		Engine.max_fps = 60
+		role = "aclient"
+		quit_at = ACTS_WAIT
+		res = {"code": _arg(a, "--net-acts-client")}
+		g._title()
+	elif "--net-playtest" in a:
+		_pt_parent()
+	elif "--net-playtest-host" in a:
+		Engine.max_fps = 60
+		role = "pthost"
+		quit_at = PT_WAIT
+		g.meta.unlocks = []
+		g.new_run()
+		res = g.net_host(Net.PORT, "127.0.0.1")
+		_write(PT_HOST_FILE, {"done": not res.ok, "ok": res.ok, "code": res.code})
+	elif "--net-playtest-client" in a:
+		Engine.max_fps = 60
+		role = "ptclient"
+		quit_at = PT_WAIT
+		res = {"code": _arg(a, "--net-playtest-client")}
+		res.ok = g.net_join(res.code)
 	elif "--net-selfcheck-host" in a:
 		Engine.max_fps = 60
 		role = "host"
@@ -120,12 +186,20 @@ func _process(_dt: float) -> void:
 	if role == "":
 		return
 	var t := Time.get_ticks_msec() - start
-	if t > QUIT_AT:
+	if t > quit_at:
 		get_tree().quit()
 	if reported:
 		return
 	if role == "host":
 		_host_frame(t)
+	elif role == "ahost":
+		_ahost_frame(t)
+	elif role == "aclient":
+		_run_steps(t, A_ORDER, ACLIENT_FILE)
+	elif role == "pthost":
+		_pthost_frame(t)
+	elif role == "ptclient":
+		_ptclient_frame(t)
 	elif role == "client":
 		_client_frame(t)
 	elif role == "lhost":
@@ -491,11 +565,36 @@ func _parent() -> void:
 		["t7_own_save_loads_after_leaving", lc.get("loadable_after_leave", false)],
 		["real_save_untouched", _real_hashes() == real],
 	]
-	if _failed(checks):
+	if _failed(checks) or not _acts_pair(real):
 		return
 	print("NETSELFCHECK tailscale join: ", "passed" if ts else "skipped (no Tailscale address on this PC)")
 	print("NETSELFCHECK OK")
 	get_tree().quit()
+
+
+func _acts_pair(real: Array) -> bool:
+	# the third pair: everything else a friend does, each through the real keys, clicks or buttons (T9)
+	var r := _pair(["--net-acts-host"], "--net-acts-client", AHOST_FILE, ACLIENT_FILE, false, "", ACTS_WAIT)
+	var ah: Dictionary = r[0]
+	var ac: Dictionary = r[1]
+	for f in [AHOST_FILE, ACLIENT_FILE]:
+		if FileAccess.file_exists(f):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(f))
+	print("NETSELFCHECK acts host ", ah)
+	print("NETSELFCHECK acts client ", ac)
+	var checks := [["acts_host_started", r[2] > 0 and ah.get("done", false)], ["acts_client_reported", ac.get("done", false)]]
+	for s in A_ORDER:
+		if not s.begins_with("_"):
+			checks.append(["client_" + s, ac.get(s, false)])
+	checks += [
+		["client_hook_on_host", int(ah.get("hooks_friend", 0)) >= 1],
+		["helm_refused_host", ah.get("host_refused", false)],
+		["helm_host_takes_and_leaves", ah.get("host_took", false) and ah.get("host_left", false)],
+		["tithe_with_friend_world_runs", ah.get("collector_up", false) and ah.get("collector_runs", false)],
+		["tithe_with_friend_paid", ah.get("collector_paid", false)],
+		["real_save_untouched_acts", _real_hashes() == real],
+	]
+	return not _failed(checks)
 
 
 func _failed(checks: Array) -> bool:
@@ -511,7 +610,7 @@ func _real_hashes() -> Array:
 	return ["user://run.json", "user://tithe.cfg"].map(func(f): return FileAccess.get_sha256(f))
 
 
-func _pair(host_args: Array, client_flag: String, hf: String, cf: String, windowed: bool, third_flag := "") -> Array:
+func _pair(host_args: Array, client_flag: String, hf: String, cf: String, windowed: bool, third_flag := "", wait := PARENT_WAIT) -> Array:
 	# a host process, then a client given the host's code; each writes its report to a file. Returns [h, c, hpid, cpid].
 	# With third_flag, a third process gets the code once the client says it is aboard.
 	for f in [hf, cf, THIRD_FILE]:
@@ -530,7 +629,7 @@ func _pair(host_args: Array, client_flag: String, hf: String, cf: String, window
 	var h := {}
 	var c := {}
 	# blocking on purpose: no frames pass, so --quit-after cannot end the wait early
-	while Time.get_ticks_msec() - t0 < PARENT_WAIT and hp > 0:
+	while Time.get_ticks_msec() - t0 < wait and hp > 0:
 		h = _read(hf)
 		c = _read(cf)
 		if cp == -1 and h.get("code", "") != "":
@@ -580,7 +679,465 @@ func _pure_checks() -> String:
 	if Net.tailscale_ip([]) != "" or Net.tailscale_ip([lan]) != "" or Net.tailscale_ip([lan, other, tsif]) != "100.70.2.3" \
 			or Net.tailscale_ip([lan, other]) != "100.100.1.1":
 		return "tailscale_ip_choice"
+	# a friend joins while the host looks at the end of a run whose last tile went under
+	var keep: Dictionary = g.tiles.duplicate()
+	g.tiles.clear()
+	var fresh = g._fresh_player()
+	g.tiles = keep
+	if not fresh is Dictionary or not fresh.has("pos"):
+		return "fresh_player_no_tiles"
+	# the chosen bait is each player's own, the count is shared: the friend has cast the last chum, this player's
+	# choice still says chum. A cast must not take chum that is not there
+	g.rod = 1
+	g.baits.chum = 0
+	g.bait = "chum"
+	g._cast(Vector2(-2.0, 0.0))
+	var ok: bool = g.fish_state == 1 and g.baits.chum == 0 and g.cast_bait == ""
+	g.new_run()
+	if not ok:
+		return "cast_without_shared_bait"
 	return ""
+
+
+# ---------- net play test (T9) ----------
+
+func _pt_parent() -> void:
+	var real := _real_hashes()
+	var r := _pair(["--net-playtest-host"], "--net-playtest-client", PT_HOST_FILE, PT_CLIENT_FILE, false, "", PT_WAIT)
+	var h: Dictionary = r[0]
+	var c: Dictionary = r[1]
+	for f in [PT_HOST_FILE, PT_CLIENT_FILE]:
+		if FileAccess.file_exists(f):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(f))
+	var kinds := []
+	for side in [["host", h], ["client", c]]:
+		var b: Dictionary = side[1].get("bot", {})
+		for l in b.get("issues", []):
+			print(l, "  (%s bot)" % side[0])
+			kinds.append(l.get_slice("[", 1).get_slice("]", 0))
+		b.erase("issues")
+		print("NETPLAYTEST %s bot " % side[0], b)
+		print("NETPLAYTEST %s stock " % side[0], side[1].get("stock", {}))
+	print("NETPLAYTEST salvage hooked by a click: host %d, client %d" % [h.get("hooks_host", 0), h.get("hooks_friend", 0)])
+	var hb: Dictionary = h.get("bot", {})
+	var cb: Dictionary = c.get("bot", {})
+	var checks := [
+		["pt_host_started", r[2] > 0 and h.get("ok", false)],
+		["pt_client_joined", c.get("joined", false)],
+		["pt_host_bot_played", float(hb.get("t", 0)) >= PT_SECS],
+		["pt_client_bot_played", float(cb.get("t", 0)) >= PT_SECS],
+		["pt_client_never_ticks", int(c.get("ticks", -1)) == 0],
+		["pt_host_made_plank", int(hb.get("made", {}).get("plank", 0)) >= 1],
+		["pt_client_made_plank", int(cb.get("made", {}).get("plank", 0)) >= 1],
+		["pt_host_hooked", int(h.get("hooks_host", 0)) >= 1],
+		["pt_client_hooked", int(h.get("hooks_friend", 0)) >= 1],
+		["pt_issue_kinds", kinds.all(func(k): return k in PT_OK_KINDS)],
+		["pt_world_stopped", h.get("frozen", false) and c.get("frozen", false)],
+		["pt_stock_match", h.has("stock") and _same(h, c, "stock")],
+		["pt_real_save_untouched", _real_hashes() == real],
+	]
+	for k in checks:
+		if not k[1]:
+			print("NETPLAYTEST FAIL: ", k[0])
+			get_tree().quit()
+			return
+	print("NETPLAYTEST OK")
+	get_tree().quit()
+
+
+func _bot(kind: String) -> Node:
+	var b: Node = load("res://playtest.gd").new()
+	b.net = kind
+	b.limit = PT_SECS
+	g.add_child(b)
+	return b
+
+
+func _bot_report() -> Dictionary:
+	var s: Dictionary = bot.stats
+	return {"t": bot.t, "issues": bot.issue_lines, "made": s.made, "crafted": s.crafted, "hook_clicks": s.hook_clicks, "casts": s.casts,
+		"strikes": s.strikes, "catches": s.catches, "misses": s.misses, "grabs": s.grabs, "rod": g.rod, "rod_at": s.get("rod_at", -1),
+		"built": s.built, "log": g.lines.slice(-4)}
+
+
+func _stock() -> Dictionary:
+	# the shared run as this machine has it; compared only once the host's world has stopped
+	return {"res": g.res, "hold": _ids(g.hold), "water": g.water, "baits": g.baits, "rod": g.rod, "tiles": g.tiles.size(),
+		"debt": g.debt, "day": g.day}
+
+
+func _pthost_frame(t: int) -> void:
+	if bot == null:
+		if not g.players.is_empty():
+			fid = g.players.keys()[0]
+			# a plank for each bot, and the parts of the first rod: from bare hands, salvage alone often does not reach a
+			# rod in 120 s, and the hook needs one. Each bot still makes its own plank, and the rod, through the game
+			g.res.wood += 6
+			g.res.weed += 4
+			g.dirty = true
+			bot = _bot("host")
+		elif t > 15000:
+			_finish(PT_HOST_FILE, {"done": true, "ok": res.ok})
+		return
+	for d in g.debris:   # on a line by a click (a hook has a flight time; a grab by hand has none): whose line
+		if d.hook and d.has("cd") and not seen.any(func(x): return is_same(x, d)):
+			seen.append(d)
+			hooks[d.own] = hooks.get(d.own, 0) + 1
+	if bot.is_processing() or (not _read(PT_CLIENT_FILE).get("bot_done", false) and t < PT_REPORT):
+		return
+	# both bots are done: the world stops (no more ticks; a late action from the friend is refused); every snapshot
+	# after this one carries exactly this run
+	var played: bool = g.alive
+	g._end("The play test is over.")
+	_finish(PT_HOST_FILE, {"done": true, "ok": res.ok, "frozen": played, "frozen_seq": g.snap_seq, "stock": _stock(),
+		"bot": _bot_report(), "hooks_host": hooks.get(1, 0), "hooks_friend": hooks.get(fid, 0), "ticks": g.ticks})
+
+
+func _ptclient_frame(t: int) -> void:
+	if bot == null:
+		if g.joined and g.snap_seq > 0:
+			bot = _bot("client")
+		elif not res.ok or t > 15000:
+			_finish(PT_CLIENT_FILE, {"done": true, "joined": false})
+		return
+	if bot.is_processing() and t < PT_REPORT:
+		return
+	if not cap.has("bot_done"):
+		cap.bot_done = true
+		if bot.is_processing():
+			bot.finish()
+		_write(PT_CLIENT_FILE, {"bot_done": true})
+	var fz: int = int(_read(PT_HOST_FILE).get("frozen_seq", -1))
+	if (fz >= 0 and g.snap_seq >= fz + 2) or t > PT_REPORT + 10000:
+		_finish(PT_CLIENT_FILE, {"done": true, "joined": true, "frozen": fz >= 0 and g.snap_seq >= fz + 2,
+			"stock": _stock(), "bot": _bot_report(), "ticks": g.ticks, "seq": g.snap_seq})
+
+
+# ---------- third pair: a friend's every action (T9) ----------
+# The client plays a scripted turn of named steps; each acts once through the real keys, clicks or buttons, then waits
+# for the host's word (a snapshot) that it worked. The host rigs the run, takes its own turns at the helm and the tithe.
+
+const H_ORDER := ["h_friend_helm", "host_refused", "h_friend_left_helm", "host_took", "h_hold", "host_left", "h_pause",
+	"collector_up", "collector_runs", "collector_paid", "h_report"]
+
+
+func _run_steps(t: int, order: Array, file: String) -> void:
+	if si >= 0 and si < order.size():
+		var n: String = order[si]
+		var ok := _until(n)
+		if not ok and t < step_t + (60000 if n.begins_with("h_") else 20000 if n in ["crash_rejoin", "strike_as_seen"] else STEP_WAIT):
+			return
+		cap[n] = ok and _value(n)
+	si += 1
+	step_t = t
+	if si < order.size():
+		_do(order[si])
+	elif file != "":
+		_finish(file, cap.merged({"done": true}))
+
+
+func _since() -> int:
+	return Time.get_ticks_msec() - start - step_t
+
+
+func _line(v: String) -> bool:
+	# a line of this machine's log says this
+	for l in g.lines:
+		if v in l:
+			return true
+	return false
+
+
+func _do(n: String) -> void:
+	match n:
+		"version_mismatch_shown":   # this machine's hello claims another message version
+			_press("Join")
+			_type(res.code)
+			for cn in multiplayer.connected_to_server.get_connections():
+				if cn.callable.get_object() == g:
+					hello_saved.append(cn.callable)
+					multiplayer.connected_to_server.disconnect(cn.callable)
+			bad_hello = func(): g._s_hello.rpc_id(1, g.PROTO + 1)
+			multiplayer.connected_to_server.connect(bad_hello)
+			_press("Connect")
+		"joined_after_mismatch":
+			multiplayer.connected_to_server.disconnect(bad_hello)
+			for c in hello_saved:
+				multiplayer.connected_to_server.connect(c)
+			_press("Connect")   # the field kept the code
+		"drink":
+			v0 = g.water
+			_tab_btn("Hold", "Drink")
+		"eat":
+			v0 = [_n("herring"), g.hunger]
+			_fish_btn("herring", "Eat")
+		"offer":
+			v0 = [_n("herring"), g.debt]
+			_fish_btn("herring", "Offer")
+		"chum":
+			v0 = [_n("herring"), g.baits.chum]
+			_fish_btn("herring", "Chum")
+		"bait_cycle":
+			_tab_btn("Hold", "Bait:")
+		"render":
+			v0 = [_n("herring"), g.res.fat]
+			_fish_btn("herring", "Render")
+		"book":
+			_tab_btn("To make", g.D.BOOKS.smelting.n)
+		"station_opens":   # a click on the bench's body, as a player clicks it
+			_mouse(g.iso(Vector2(BENCH)) + Vector2(0, -30), true)
+		"station_make":
+			v0 = g.res.plate
+			var mk = g.station_vb.find_child("make_plate", true, false)
+			if mk is Button and not mk.disabled:
+				mk.pressed.emit()
+		"_ws_open":
+			_key(KEY_ESCAPE)   # the bench's pop-up away first
+			_key(g.K("workshop"))
+		"_ws_tackle": _hit("cat_Tackle")
+		"_ws_rod1": _hit("row_rod1")
+		"ws_rod": _hit("ws_act")
+		"_ws_gland": _hit("row_gland")
+		"ws_gland":
+			v0 = g.baits.gland
+			_hit("ws_act")
+		"_ws_close": _key(KEY_ESCAPE)
+		"cast_aim":   # the cursor on open water, then the act key
+			_mouse(g.iso(AIM), false)
+			_key(g.K("act"))
+		"strike_as_seen":
+			v0 = [_n("herring"), false, -1, 0]   # catch before, struck, the snapshot seen, when it came
+		"hook_click":
+			v0 = [g.res.scrap, -10000]
+		"helm_take", "helm_release", "host_refused", "host_took", "host_left":
+			if n == "helm_release":
+				_hold(g.K("left"), false)
+			_key(g.K("repel"))
+		"helm_steer":
+			v0 = g.heading
+			_hold(g.K("left"), true)
+		"helm_refused":
+			v0 = false
+		"crash_rejoin":   # this game goes silent, as a crashed one would (no goodbye), and joins again at once
+			old_peer = net.peer
+			multiplayer.multiplayer_peer = null
+			net.peer = null
+			net.state = "idle"
+			g.net_role = ""
+			g.joined = false
+			g.players.clear()
+			g.left_msg = ""
+			g.net_join(res.code)
+		"collector_up":   # the debt reaches 100 while the friend is aboard
+			v0 = g.ticks
+			g.debt = 99.5
+			g.add_debt(1.0, "Test")
+		"collector_paid":
+			var pay := _btn_prefix("Pay in catch")
+			if pay:
+				pay.pressed.emit()
+
+
+func _until(n: String) -> bool:
+	match n:
+		"_title": return _since() > 300
+		"version_mismatch_shown": return g.lobby_err != ""
+		"joined_after_mismatch": return g.joined and g.snap_seq > 0
+		"_rigged": return g.tiles.size() >= 12 and g.hold.size() >= 7
+		"drink": return g.water == v0 - 1
+		"eat": return _n("herring") == v0[0] - 1 and g.hunger > v0[1] + 5.0
+		"offer": return _n("herring") == v0[0] - 1 and g.debt < v0[1] - 4.0
+		"chum": return _n("herring") == v0[0] - 1 and g.baits.chum == v0[1] + 2
+		"bait_cycle": return g.bait == "chum"
+		"render": return _n("herring") == v0[0] - 1 and g.res.fat > v0[1]
+		"book": return g.learned.has("smelting")
+		"station_opens": return g.station == BENCH and g.station_box.visible
+		"station_make": return g.res.plate == v0 + 1
+		"_ws_open": return g.modal != null and g.modal.has_meta("ws")
+		"_ws_tackle": return g.ws_cat == "Tackle"
+		"_ws_rod1": return g.ws_sel == "rod1"
+		"ws_rod": return g.rod == 1
+		"_ws_gland": return g.ws_sel == "gland"
+		"ws_gland": return g.baits.gland == v0 + 1
+		"_ws_close": return g.modal == null
+		"cast_aim": return g.fish_state >= 1 and g.bob.distance_to(AIM) < 0.3
+		"strike_as_seen":   # the host rigs a narrow zone (0.05); strike while the marker this machine shows is in it, once
+			# that snapshot is 40 ms old (a player's reaction). By then the host's own marker has moved on 0.064 or more:
+			# judged there, always a miss; judged where the player saw it, a catch.
+			if g.snap_seq != v0[2]:
+				v0[2] = g.snap_seq
+				v0[3] = _now()
+			if g.fish_state == 2 and not v0[1] and _now() - v0[3] >= 40 and absf(pingpong(g.marker_t * 1.6, 1.0) - g.zone) <= g.zone_w / 2.0:
+				_key(g.K("strike"))
+				v0[1] = true
+			return _n("herring") > v0[0]
+		"hook_click":   # click the salvage this machine shows; a hook can slip (one in ten): click again
+			if g.hook_cd <= 0.0 and _now() > v0[1] + 600:
+				for d in g.debris:
+					if d.k == "scrap" and not d.hook:
+						_mouse(g.iso(d.p), true)
+						v0[1] = _now()
+						break
+			return g.res.scrap > v0[0] or g.debris.any(func(d): return d.hook and d.get("own", 0) == multiplayer.get_unique_id())
+		"helm_take": return g.helm
+		"_helm_hold": return _since() > 1500   # the host tries the helm meanwhile, and is refused
+		"helm_steer": return _since() > 700
+		"helm_release": return not g.helm
+		"helm_refused":   # the host has taken the helm: this machine's repel key must not take it
+			if not v0 and g.players.has(1) and g.players[1].get("helm", false):
+				_key(g.K("repel"))
+				v0 = true
+			return v0 and _line("Your friend has the helm.")
+		"tithe_told": return _line("The tithe is due. Your friend is choosing")
+		"tithe_paid_seen": return g.debt < 1.0 and g.tithes == 1
+		"crash_rejoin":
+			if g.net_role == "" and g.left_msg != "":   # refused (or dropped): note why, and try again
+				cap.crash_refused = g.left_msg
+				g.left_msg = ""
+				g.net_join(res.code)
+			cap.rejoin_ms = _since()
+			return g.joined
+		# host
+		"h_friend_helm": return g.players.has(fid) and g.players[fid].helm
+		"host_refused", "collector_up": return true
+		"h_friend_left_helm": return g.players.has(fid) and not g.players[fid].helm
+		"host_took": return g.helm
+		"h_hold": return _since() > 2500
+		"host_left": return not g.helm
+		"h_pause": return _since() > 500
+		"collector_runs": return _since() > 1000
+		"collector_paid": return g.debt < 1.0 and g.tithes == 1 and g.modal == null
+		"h_report": return _read(ACLIENT_FILE).get("done", false)
+	return true
+
+
+func _value(n: String) -> bool:
+	match n:
+		"version_mismatch_shown":
+			return "different version" in g.lobby_err and _lobby("join") and _shown(g.lobby_err) and g.net_role == ""
+		"welcome_kept":   # the first snapshot after joining is not taken for the host casting off again
+			return _line("You climb aboard your friend's raft") and not _line("your friend with you")
+		"strike_as_seen": return not _line("Mistimed")
+		"helm_steer": return g.heading < v0 - 0.1
+		"helm_refused": return not g.helm
+		"host_refused": return not g.helm and _line("Your friend has the helm.")
+		"collector_up": return g.modal != null and _btn_prefix("Pay in catch") != null
+		"collector_runs": return g.ticks > v0 and g.modal != null
+	return true
+
+
+func _ahost_rig() -> void:
+	# a raft of 4 x 3 with a bench, an altar, a vat, a sail and a rudder; the friend by the rudder, the host in reach of it;
+	# catch, stock and a gland for every button; salvage held beside the friend; nothing else drifts in or rises
+	g.spawn_t = 1.0e9
+	g.gnaw_t = 1.0e9
+	g.debris.clear()
+	for x in 4:
+		for y in 3:
+			if not g.tiles.has(Vector2i(x, y)):
+				g._new_tile(Vector2i(x, y), "junk")
+	for s in [["bench", BENCH], ["altar", Vector2i(2, 0)], ["vat", Vector2i(0, 2)], ["sail", Vector2i(1, 2)], ["rudder", Vector2i(3, 2)]]:
+		g.tiles[s[1]].s = s[0]
+	g.pos = Vector2(2, 1)
+	g.players[fid].pos = Vector2(3, 2)
+	g.hold.clear()
+	for id in ["herring", "herring", "herring", "herring", "twoface", "twoface", "twoface"]:
+		g.hold.append({"id": id, "age": 0.0})
+	g.hunger = 50.0
+	g.debt = 50.0
+	g.res.merge({"plank": 2, "rope": 2, "scrap": 2, "ink": 1, "bone": 2, "gland": 1}, true)
+	scrap = {"p": Vector2(5, 2), "k": "scrap", "hook": false, "ghost": false}
+	g.debris.append(scrap)
+	g.dirty = true
+
+
+func _ahost_frame(t: int) -> void:
+	if fid == 0:
+		if not g.players.is_empty():
+			fid = g.players.keys()[0]
+			_ahost_rig()
+		elif t > 20000:
+			_finish(AHOST_FILE, {"done": true, "ok": res.ok, "friend": false})
+		return
+	if g.players.has(fid):
+		var p: Dictionary = g.players[fid]
+		if not scrap.hook and g.debris.any(func(d): return is_same(d, scrap)):
+			scrap.p = p.pos + Vector2(2.0, 0.0)
+		if not bit and p.fish_state == 1:   # the friend's cast is out: a bite at once, with a narrow zone
+			bit = true
+			p.fish_state = 2
+			p.fish_t = 99.0
+			p.marker_t = 0.0
+			p.zone = 0.5
+			p.zone_w = 0.05
+			p.pending = "herring"
+	for d in g.debris:
+		if d.hook and d.has("cd") and not seen.any(func(x): return is_same(x, d)):
+			seen.append(d)
+			hooks[d.own] = hooks.get(d.own, 0) + 1
+	cap.hooks_friend = hooks.get(fid, 0)
+	_run_steps(t, H_ORDER, AHOST_FILE)
+
+
+func _now() -> int:
+	return Time.get_ticks_msec() - start
+
+
+func _n(id: String) -> int:
+	return g.hold.filter(func(f): return f.id == id).size()
+
+
+func _mouse(at: Vector2, click: bool) -> void:
+	# the cursor to a point of the sea view (game pixels), as a real one is placed in the window; and a click there
+	var w: Vector2 = g.get_viewport().get_final_transform() * (at * g.SCALE)
+	var evs: Array = [InputEventMouseMotion.new()]
+	if click:
+		for down in [true, false]:
+			var e := InputEventMouseButton.new()
+			e.button_index = MOUSE_BUTTON_LEFT
+			e.pressed = down
+			evs.append(e)
+	for e in evs:
+		e.position = w
+		e.global_position = w
+		Input.parse_input_event(e)
+	Input.flush_buffered_events()
+
+
+func _tab_btn(tab: String, prefix: String) -> void:
+	for b in g.tabs[tab].find_children("*", "Button", true, false):
+		if b.text.begins_with(prefix) and not b.disabled:
+			b.pressed.emit()
+			return
+	cap["missing_" + prefix.to_snake_case()] = true
+
+
+func _fish_btn(id: String, text: String) -> void:
+	# the button on that catch's row of the Hold tab
+	var kids: Array = g.tabs["Hold"].get_children()
+	for i in kids.size() - 1:
+		if kids[i] is Label and kids[i].text.begins_with(g.D.FISH[id].n + " x"):
+			for b in kids[i + 1].get_children():
+				if b is Button and b.text == text and not b.disabled:
+					b.pressed.emit()
+					return
+	cap["missing_" + text.to_lower()] = true
+
+
+func _hit(n: String) -> void:
+	var b = g.modal.find_child(n, true, false) if g.modal != null else null
+	if b is Button and not b.disabled:
+		b.pressed.emit()
+	else:
+		cap["missing_" + n] = true
+
+
+func _btn_prefix(prefix: String) -> Button:
+	if g.modal != null:
+		for b in g.modal.find_children("*", "Button", true, false):
+			if b.text.begins_with(prefix):
+				return b
+	return null
 
 
 # ---------- lobby pair (T6, T7) ----------
@@ -776,5 +1333,8 @@ func _write(path: String, d: Dictionary) -> void:
 func _read(path: String) -> Dictionary:
 	if not FileAccess.file_exists(path):
 		return {}
-	var d = JSON.parse_string(FileAccess.get_file_as_string(path))
+	var s := FileAccess.get_file_as_string(path)
+	if s == "":
+		return {}   # the other process has just opened it to write
+	var d = JSON.parse_string(s)
 	return d if d is Dictionary else {}

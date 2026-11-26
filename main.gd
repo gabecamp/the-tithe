@@ -159,7 +159,7 @@ var sfx_counts := {}         # how often each sound fired (read by the play-test
 # Two players on one raft (net.gd holds the peer). The host simulates and writes everything; a client sends what its
 # player does and draws what the host sends. Each player's own state is the PV variables: the host keeps its own in the
 # globals and a friend's in players, and swaps a friend's in (_as) to run the same single-player code for them.
-const PROTO := 1                 # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
+const PROTO := 2                 # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
 const SNAP_DT := 0.1             # seconds between snapshots
 const PV := ["pos", "facing", "walk_t", "walk_phase", "walk_amp", "fish_state", "fish_t", "marker_t", "bob", "zone", "zone_w",
 	"pending", "bait", "cast_bait", "cast_t", "hook_cd", "build", "helm", "pops"]
@@ -171,7 +171,7 @@ const SNAP_W := ["tiles", "debris", "res", "hold", "baits", "water", "rod", "hun
 	"buoy", "tithes", "learned", "run_id"]   # the shared run, as a snapshot carries it
 # What a friend may ask the host to do, and the kind of each argument. Anything else is refused (see _act_ok).
 const ACTS := {"_drink": [], "_eat_ration": [], "_cycle_bait": [], "_craft_rod": [], "_craft_gland": [], "_grab": [],
-	"_strike": [], "_repel": [], "_eat": ["fish"], "_offer": ["fish"], "_chum": ["fish"], "_render": ["fish"],
+	"_strike": ["mark"], "_repel": [], "_eat": ["fish"], "_offer": ["fish"], "_chum": ["fish"], "_render": ["fish"],
 	"_make": ["recipe"], "_craft_book": ["book"], "_cast": ["at"], "_hook": ["at"], "_place_at": ["build", "cell"]}
 var net: Node                    # net.gd
 var net_role := ""               # "" alone, "host", or "client"
@@ -1310,7 +1310,7 @@ func _unhandled_input(e: InputEvent) -> void:
 				_act("_grab")
 			else:
 				_act("_cast", [uniso(get_viewport().get_mouse_position() / SCALE)])
-		elif kc == K("strike"): _act("_strike")
+		elif kc == K("strike"): _act("_strike", [marker_t])
 		elif kc == K("repel"): _act("_repel")
 		elif kc == K("bestiary"): _show_bestiary()
 		elif kc == K("mute"): _toggle_mute()
@@ -1479,6 +1479,9 @@ func _cast(aim = null) -> void:
 		else:
 			say("Aim the cursor at open water, then press {act}.")
 		return
+	if bait != "" and baits[bait] <= 0:
+		bait = ""   # the choice is each player's own, the count is shared: the friend used the last of it
+		dirty = true
 	cast_bait = bait
 	if bait != "":
 		baits[bait] -= 1
@@ -1497,11 +1500,14 @@ func _cast(aim = null) -> void:
 	fish_t = randf_range(3.0, 8.0) * (0.5 if cast_bait == "chum" else 1.0) * (0.6 if running("winch") else 1.0)
 
 
-func _strike() -> void:
+func _strike(seen := -1.0) -> void:
+	# seen: the marker as the striking player's screen showed it. A friend's screen is a snapshot or more behind the
+	# host, so the strike is judged where they saw the marker (at most half a second back), not where it is by now
 	if fish_state != 2:
 		return
 	fish_state = 0
-	if absf(pingpong(marker_t * 1.6, 1.0) - zone) <= zone_w / 2.0:
+	var mt := clampf(seen, marker_t - 0.5, marker_t) if seen >= 0.0 else marker_t
+	if absf(pingpong(mt * 1.6, 1.0) - zone) <= zone_w / 2.0:
 		_land(pending)
 	else:
 		say("Mistimed. The line goes slack.")
@@ -1870,6 +1876,7 @@ func net_join(code: String) -> bool:
 		return false
 	net_role = "client"
 	joined = false
+	snap_seq = 0   # no word from this host yet (see _c_snap)
 	players.clear()
 	interp.clear()
 	return true
@@ -1918,8 +1925,8 @@ func _carry_friends() -> void:
 
 
 func _fresh_player() -> Dictionary:
-	# a friend comes aboard on the tile farthest from the host, standing idle
-	var spot: Vector2i = tiles.keys()[0]
+	# a friend comes aboard on the tile farthest from the host, standing idle (with no raft left, where it was)
+	var spot: Vector2i = tiles.keys()[0] if not tiles.is_empty() else Vector2i.ZERO
 	for c in tiles:
 		if Vector2(c).distance_to(pos) > Vector2(spot).distance_to(pos):
 			spot = c
@@ -2008,6 +2015,7 @@ func _arg_ok(kind: String, a) -> bool:
 		"book": return a is String and D.BOOKS.has(a)
 		"build": return a is String and D.BUILD.has(a) and tier_lock(tier_of(a)) == ""
 		"at": return a is Vector2 and a.is_finite() and absf(a.x) <= 64.0 and absf(a.y) <= 64.0
+		"mark": return a is float and is_finite(a)
 		"cell": return a is Vector2i and absi(a.x) <= 64 and absi(a.y) <= 64
 	return false
 
@@ -2140,7 +2148,7 @@ func _c_snap(s) -> void:
 	# pop-up, what it is placing) is left alone; the side panel is rebuilt only if something it shows changed.
 	if net_role != "client" or not joined or not s is Dictionary or not s.get("pl") is Dictionary:
 		return
-	var was_run := run_id
+	var was_run := run_id if snap_seq > 0 else -1   # the first word from this host is no "cast off again"
 	var was_helm := helm
 	for k in SNAP_W:
 		if s.has(k):
@@ -2173,7 +2181,7 @@ func _c_snap(s) -> void:
 	if helm and not was_helm:   # took the helm: as on the host, nothing else is in hand
 		station = null
 		build = ""
-	if run_id != was_run:   # the host cast off again: this machine starts the new run with it
+	if run_id != was_run and was_run >= 0:   # the host cast off again: this machine starts the new run with it
 		if not alive:
 			_close_modal()   # the end screen
 		alive = true
