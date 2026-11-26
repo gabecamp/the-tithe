@@ -305,6 +305,8 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 4. By hand: title, New run (only if the current save can go), craft a plank, Escape, close; try the helm and the lobby.
 5. Not pushed, not merged into `main`. Worktrees `.claude/worktrees/{helm-0a110c0,mp3,mp4,mp5}` hold only applied copies and can be removed.
 
+Final launch checks (2026-11-27): plain start from source and of the exported exe (no test flags) with no script errors and save hashes unchanged; the old save's keys all still load; no Windows Firewall rule exists yet for the game, so the first real join needs Allow.
+
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 
 Reviewer findings are numbered as the reviewer reported them. Disposition:
