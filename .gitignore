@@ -1,0 +1,9 @@
+# Godot build cache and local editor state
+.godot/
+*.tmp
+*.translation
+export_presets.cfg.bak
+# local scratch: preview renders, tooling and the installed skill folders
+ui_previews/
+.claude/
+.agents/
