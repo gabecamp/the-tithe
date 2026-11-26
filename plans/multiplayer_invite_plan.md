@@ -244,9 +244,15 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - Plan flaw (D2): after a manual port forward the game still has no public IP, so it never shows a code.
 - **STOP: the user decides how the friend connects before AC1/AC2 can be proven over the internet. No relay or outside lookup has been built.**
 
+### User's decisions after checkpoint 2 (2026-11-26)
+
+- **D3 Connectivity: Tailscale.** The invite code carries the host's Tailscale address (100.64.0.0/10) and the bound port. This replaces UPnP + public IP as the way to connect, and removes the D2 dead end. No relay, no outside lookup. The AC2 wording ("public IP", "UPnP opens the port") no longer applies to this path.
+- To build (before or with T6): `net.host()` picks the Tailscale address for the code when there is one; with none, say that Tailscale is not running. Whether to keep the UPnP path as a fallback is the builder's call (default: delete it).
+- **Pause before checkpoint 3.** The user wants to play the helm first. Do not start T4 until the user says so.
+
 ### Next: checkpoint 3 (shared world), T4 then T5
 
-- Transport-independent: ENet over loopback in tests. Start after the user's answer on connectivity.
+- Transport-independent: ENet over loopback in tests. Waiting for the user's go-ahead.
 - Notes for T4: `net.gd` (`host(port, use_upnp)`, `join`, `connected()`, `is_host()`, signal `upnp_done`); extend `nettest.gd`; `helm` is per player; net test modes already count as `_testing()`.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
