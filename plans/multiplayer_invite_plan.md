@@ -250,9 +250,19 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - To build (before or with T6): `net.host()` picks the Tailscale address for the code when there is one; with none, say that Tailscale is not running. Whether to keep the UPnP path as a fallback is the builder's call (default: delete it).
 - **Pause before checkpoint 3.** The user wants to play the helm first. Do not start T4 until the user says so.
 
+### Overnight run (2026-11-26): user said proceed with everything without them
+
+- Pause lifted. Not allowed without the user: push, merge to `main`, release upload, `git reset --hard`, relay, outside lookup.
+- Save reference updated: the user played after trying the helm. `run.json` sha256 starts `ac9dc7fb6fc387d3`, `tithe.cfg` `22bfcda7d1ce1cfb`; copy in `the-tithe-userdata-backup-2026-11-26/before-overnight`.
+- T4/T5 are built in a hand-made worktree `.claude/worktrees/mp3` and applied as a patch after the lead's checks.
+- **Rulings for T4.** Client button presses go to the host through one allowlisted action dispatcher. Per player also: all fishing-minigame state, `helm`, `hook_cd`; hooked debris remembers its owner. One helmsman at a time. Choices the simulation itself opens (tithe collector) are decided on the host; the client is told in the log. Death or the lighthouse ending shows the end screen on both. Host gone: the client returns to the title with a message. Client gone: the host plays on. Snapshots must not reset the client's local UI state.
+- **Rulings for T7.** Net test modes use a scratch run-save path; the role guard is what the test exercises.
+- **Rulings for the exe check.** No New run against the live save: prove the exe through test modes and screenshots; the by-hand pass is the user's.
+- **AC2 rewritten (D3):** the invite code holds the host's Tailscale address and bound port; with no Tailscale the host is told so and gets no code. A join across two machines stays unproven.
+
 ### Next: checkpoint 3 (shared world), T4 then T5
 
-- Transport-independent: ENet over loopback in tests. Waiting for the user's go-ahead.
+- Transport-independent: ENet over loopback in tests. IN PROGRESS: Opus agent working in `.claude/worktrees/mp3`.
 - Notes for T4: `net.gd` (`host(port, use_upnp)`, `join`, `connected()`, `is_host()`, signal `upnp_done`); extend `nettest.gd`; `helm` is per player; net test modes already count as `_testing()`.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
