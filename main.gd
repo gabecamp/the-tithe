@@ -371,6 +371,8 @@ func _ready() -> void:
 		add_child(bot)
 	elif "--shot" in args:
 		_shot(args[args.find("--shot") + 1])
+	elif _net_mode():
+		add_child(load("res://nettest.gd").new())   # net test and by-hand modes, see nettest.gd
 
 
 func new_run() -> void:
@@ -1668,9 +1670,15 @@ func _load() -> void:
 		for k in meta:
 			meta[k] = c.get_value("meta", k, meta[k])
 
+const NET_FLAGS := ["--host", "--join", "--net-selfcheck", "--net-selfcheck-host", "--net-selfcheck-client", "--upnp-probe"]
+
+func _net_mode() -> bool:
+	var a := OS.get_cmdline_user_args()
+	return NET_FLAGS.any(func(f): return f in a)
+
 func _testing() -> bool:
 	var a := OS.get_cmdline_user_args()
-	return "--selfcheck" in a or "--playtest" in a or "--shot" in a
+	return "--selfcheck" in a or "--playtest" in a or "--shot" in a or _net_mode()
 
 
 func _run_to_dict() -> Dictionary:

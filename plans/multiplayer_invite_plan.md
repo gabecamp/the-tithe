@@ -235,6 +235,20 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - Checks run by the lead: `SELFCHECK OK, died on day 2`, no script errors; removing the input guard fails the assert "acted from the helm"; `--playtest 300` ISSUE kinds station-button, station-click (baseline set). Save hashes unchanged.
 - Not covered: the playtest bot never reaches the helm; nothing on the raft shows you are at it (log lines only); not tried by hand in the real window.
 
+### Checkpoint 2: transport PASS; direct connection over the internet BLOCKED (2026-11-26)
+
+- T8 + T3 by an Opus sub-agent (`net.gd`, `nettest.gd`, small dispatch in `main.gd`); diff read and checks rerun by the lead.
+- `--net-selfcheck`: `NETSELFCHECK OK` (two processes over loopback). Join on the wrong port: `NETSELFCHECK FAIL: client_connected`. Port dropped from `code_for`: `NETSELFCHECK FAIL: code_roundtrip 127.0.0.1:7777`. `--selfcheck` unchanged. Save hashes unchanged.
+- Direct connection with UPnP did not work on the host's network. No port mapping was made.
+- Fixed: the manual-forward message named a virtual adapter's address.
+- Plan flaw (D2): after a manual port forward the game still has no public IP, so it never shows a code.
+- **STOP: the user decides how the friend connects before AC1/AC2 can be proven over the internet. No relay or outside lookup has been built.**
+
+### Next: checkpoint 3 (shared world), T4 then T5
+
+- Transport-independent: ENet over loopback in tests. Start after the user's answer on connectivity.
+- Notes for T4: `net.gd` (`host(port, use_upnp)`, `join`, `connected()`, `is_host()`, signal `upnp_done`); extend `nettest.gd`; `helm` is per player; net test modes already count as `_testing()`.
+
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 
 Reviewer findings are numbered as the reviewer reported them. Disposition:
