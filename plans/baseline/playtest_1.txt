@@ -1,0 +1,22 @@
+Godot Engine v4.7.2.stable.mono.official.ed1daf0bf - https://godotengine.org
+
+ISSUE [station-button] t=171 day 1: the vat pop-up has no working button for glue
+ISSUE [station-click] t=187 day 1: clicking the vat at (-1, 0) does not open it; log: Bottle: 'Whatever you take is written down. I have seen the fish it is written on.'
+PLAYTEST DONE  game-seconds 300
+runs ended 0, furthest day 2, max tiles 8, unlocks bought 0, tithes due 0, debt peak 35
+hook clicks 302 (took 79), casts 34 (failed 0), strikes 33 (catches 33, misses 0), repels 0
+hook misses by last log line { "The hook slips off.": 16, "Not a fish. A bit of scrap, sn": 10, "Caught: Kelp Eel.": 46, "Not a fish. A bit of wood, sna": 7, "The wreck breaks up as you com": 2, "Caught: Grey Herring.": 54, "A wreck crate: planks, scrap, ": 1, "The hook slips off.  (x2)": 25, "The hook slips off.  (x3)": 1, "Caught: Tin Mackerel.": 7, "NEW: Herring With Two Faces. B": 16, "Bottle: \'Whatever you take is ": 1, "A longer line. Things further ": 2, "Day 2. The current has not let": 1, "Caught: Bone Perch.": 5, "Not a fish. A bit of weed, sna": 21, "Something takes the line. Spac": 1, "Caught: Parson Squid.": 6 }
+grabs by hand 7, rod at end 2, seconds to first rod 67
+ticks starving 0, ticks parched 0
+built { "tile": 4, "catcher": 1, "bench": 1, "grill": 1, "vat": 1, "boiler": 1 }
+crafted { "plank": 8, "rope": 10, "plate": 8 }
+resources at end { "wood": 29, "weed": 21, "scrap": 8, "glass": 10, "bone": 8, "ink": 6, "gland": 0, "chitin": 0, "fat": 0, "plank": 4, "rope": 4, "plate": 4, "pipe": 0, "wire": 0, "oil": 0, "glue": 0, "ration": 0 }
+tithes paid in the final run 0, next price 3
+guide reached step 0 of 7 (finished: true)
+sounds fired { "creak_0": 8, "creak_1": 6, "hook": 105, "salvage": 93, "craft": 26, "ui_click": 110, "creak_2": 8, "discover": 4, "cast": 34, "build": 9, "bite": 33, "catch": 28, "tile_lost": 1, "dusk": 1, "dawn": 1 }
+sounds never fired ["beneath", "death", "drink", "eat", "gnaw", "miss", "repel", "tithe", "ui_deny"]; loops playing ["sea_loop", "drone_loop", "night_loop"]
+issues: { "station-button": 47, "station-click": 1 }
+WARNING: 11 ObjectDB instances were leaked at exit (run with `--verbose` for details).
+   at: cleanup (core/object/object.cpp:2536)
+ERROR: 2 resources still in use at exit (run with --verbose for details).
+   at: clear (core/io/resource.cpp:822)

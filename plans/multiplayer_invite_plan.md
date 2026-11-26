@@ -199,7 +199,20 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 
 ## Progress
 
-(empty at the start)
+### Rulings (made by the running session)
+
+- **Restore point.** "Backup folder" and "restore-point copy" predate git. The checkpoint commit on `multiplayer` is the restore point.
+- **AC6 comparator.** Runs are not byte-stable (leak counts and playtest timings differ). Selfcheck matches when the line `SELFCHECK OK, died on day 2` prints with no `SCRIPT ERROR` or `Assertion failed`. Playtest matches when every ISSUE *kind* is in the baseline set {`station-button`, `station-click`}.
+- **Test saves.** Both net processes share this PC's `user://`, which holds the real `run.json`. Net test modes use a scratch run-save path; the AC8 breaking change must change the scratch file, not the real one. Stale `user://net_*.txt` are deleted before each run.
+- **`--net-selfcheck`** is the parent mode that starts the host and client processes; it is part of `_testing()` too.
+- **Loopback vs router.** The two-process test connects with `code_for("127.0.0.1", port)`. The router/UPnP probe is a separate one-off that removes its mapping.
+
+### Checkpoint 0: PASS (2026-11-26)
+
+- Git: `the-tithe` is a repo. `main` at `0a110c0`, baseline `4036461`, was clean and tracking `origin/main`. (The "not a git repo" report was about the parent `Downloads` folder.) Branch `multiplayer` created from `0a110c0`.
+- Baselines: `plans/baseline/selfcheck_{1,2,3}.txt` (all `SELFCHECK OK, died on day 2`, exit 0) and `playtest_{1,2}.txt` (`--playtest 300`; run 1 ISSUE kinds station-button, station-click; run 2 station-button).
+- `TheTithe.tmp*`: absent from `TheTithe-build` and `Downloads`.
+- User save backup: `C:\Users\Gabe\Downloads\the-tithe-userdata-backup-2026-11-26`. sha256 `run.json` `62d51c61b17486742a32e168d9f3e89f54ea2f8591ffd8ebc2415ec9b906833a`, `tithe.cfg` `22bfcda7d1ce1cfbcde613150aa55a45015fda73a8ddaab81fd7bbf1df5bb42c`. Unchanged after the baseline runs; re-check after every checkpoint.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 

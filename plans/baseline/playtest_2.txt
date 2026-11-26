@@ -1,0 +1,19 @@
+Godot Engine v4.7.2.stable.mono.official.ed1daf0bf - https://godotengine.org
+
+ISSUE [station-button] t=298 day 2: the vat pop-up has no working button for glue
+PLAYTEST DONE  game-seconds 300
+runs ended 0, furthest day 2, max tiles 8, unlocks bought 0, tithes due 0, debt peak 32
+hook clicks 223 (took 68), casts 33 (failed 0), strikes 33 (catches 33, misses 0), repels 0
+hook misses by last log line { "A hook and a line. Click salva": 6, "Fog ahead: the dark pip on the": 3, "Something takes the line. Spac": 7, "Caught: Tin Mackerel.": 25, "Not a fish. A bit of glass, sn": 30, "Bottle: \'The lighthouse is not": 9, "The hook slips off.": 16, "Caught: Kelp Eel.": 26, "Night. The lighthouse is back,": 5, "The hook slips off.  (x2)": 2, "Bottle: a page of tally marks.": 12, "A wreck on the horizon, to por": 7, "Caught: Grey Herring.": 5, "Bottle: \'Day 40. It feeds me e": 2 }
+grabs by hand 9, rod at end 1, seconds to first rod 90
+ticks starving 0, ticks parched 0
+built { "tile": 4, "catcher": 1, "bench": 1, "grill": 1, "vat": 1, "boiler": 1 }
+crafted { "plank": 14, "rope": 11, "plate": 8 }
+resources at end { "wood": 5, "weed": 20, "scrap": 0, "glass": 16, "bone": 2, "ink": 0, "gland": 0, "chitin": 0, "fat": 0, "plank": 6, "rope": 5, "plate": 4, "pipe": 0, "wire": 0, "oil": 0, "glue": 0, "ration": 0 }
+tithes paid in the final run 0, next price 3
+guide reached step 0 of 7 (finished: true)
+sounds fired { "creak_1": 9, "creak_2": 6, "creak_0": 5, "hook": 88, "salvage": 77, "discover": 3, "craft": 33, "ui_click": 74, "cast": 33, "bite": 33, "catch": 25, "build": 9, "dusk": 1, "dawn": 1, "beneath": 1 }
+sounds never fired ["death", "drink", "eat", "gnaw", "miss", "repel", "tile_lost", "tithe", "ui_deny"]; loops playing ["sea_loop", "drone_loop", "night_loop"]
+issues: { "station-button": 8 }
+WARNING: 6 ObjectDB instances were leaked at exit (run with `--verbose` for details).
+   at: cleanup (core/object/object.cpp:2536)
