@@ -260,10 +260,20 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - **Rulings for the exe check.** No New run against the live save: prove the exe through test modes and screenshots; the by-hand pass is the user's.
 - **AC2 rewritten (D3):** the invite code holds the host's Tailscale address and bound port; with no Tailscale the host is told so and gets no code. A join across two machines stays unproven.
 
-### Next: checkpoint 3 (shared world), T4 then T5
+### Checkpoint 3: PASS (2026-11-26)
 
-- Transport-independent: ENet over loopback in tests. IN PROGRESS: Opus agent working in `.claude/worktrees/mp3`.
-- Notes for T4: `net.gd` (`host(port, use_upnp)`, `join`, `connected()`, `is_host()`, signal `upnp_done`); extend `nettest.gd`; `helm` is per player; net test modes already count as `_testing()`.
+- T4 + T5 by an Opus sub-agent (`main.gd`, `nettest.gd`): host simulates; client sends keys and allowlisted actions; snapshots 10/s; host swaps a friend's per-player variables into the globals to reuse single-player code.
+- Checks run by the lead: `NETSELFCHECK OK` (twice, and again after restoring); `SELFCHECK OK, died on day 2`; playtest ISSUE kinds station-button, station-click; save hashes unchanged.
+- Breaking changes, each a named failure: client calls `_tick` -> `client_never_ticks` (AC3); client clears hold -> `ac4_client_sees_shared_hold`; other drawn with "player" -> `ac5_host_draws_other_bald`; process gate removed -> a script error in `--selfcheck` (AC6).
+- AC5 also seen in two windowed screenshots: each side draws itself as `player.png` and the other as the bald pirate.
+- Lead read the network handlers: sender id comes from the engine, actions are allowlisted with typed arguments, and each action re-checks affordability.
+- Not exercised by any test: client cast with aim, hook by click, helm and one-helmsman refusal, station Make/eat/drink/bait/offer/chum/render/books/rod/gland, tithe collector with a friend aboard.
+- Known limits: the whole run is sent reliably 10 times a second (a lost packet stalls the rest); no client-side prediction; host's Workshop does not refresh while open.
+- Rule change for the friend only: offer needs an altar, render a vat, cast a rod.
+
+### Next: checkpoint 4 (T7 save guards, then T6 lobby + Tailscale code)
+
+- IN PROGRESS: one Opus agent in `.claude/worktrees/mp4`. See the overnight rulings above.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 

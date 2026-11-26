@@ -156,6 +156,41 @@ var facing := 1.0         # -1 when walking toward the left of the screen
 var pops := []            # catches rising off the line: {id, t}
 var guide_t := 0.0
 var sfx_counts := {}         # how often each sound fired (read by the play-test bot)
+# Two players on one raft (net.gd holds the peer). The host simulates and writes everything; a client sends what its
+# player does and draws what the host sends. Each player's own state is the PV variables: the host keeps its own in the
+# globals and a friend's in players, and swaps a friend's in (_as) to run the same single-player code for them.
+const PROTO := 1                 # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
+const SNAP_DT := 0.1             # seconds between snapshots
+const PV := ["pos", "facing", "walk_t", "walk_phase", "walk_amp", "fish_state", "fish_t", "marker_t", "bob", "zone", "zone_w",
+	"pending", "bait", "cast_bait", "cast_t", "hook_cd", "build", "helm", "pops"]
+const SNAP_PV := ["pos", "facing", "walk_phase", "walk_amp", "fish_state", "marker_t", "bob", "zone", "zone_w", "bait", "cast_t",
+	"hook_cd", "helm", "pops"]   # what a snapshot carries per player
+const SNAP_W := ["tiles", "debris", "res", "hold", "baits", "water", "rod", "hunger", "thirst", "sanity", "health", "debt",
+	"debt_rate", "clock", "run_t", "day", "gnaw", "gnaw_t", "misses", "taken", "heading", "drift", "sea_off", "wpos", "light",
+	"wreck", "fogs", "in_fog", "steam_sup", "steam_dem", "steam_ok", "pow_sup", "pow_dem", "power_ok", "charge", "cap", "weight",
+	"buoy", "tithes", "learned", "run_id"]   # the shared run, as a snapshot carries it
+# What a friend may ask the host to do, and the kind of each argument. Anything else is refused (see _act_ok).
+const ACTS := {"_drink": [], "_eat_ration": [], "_cycle_bait": [], "_craft_rod": [], "_craft_gland": [], "_grab": [],
+	"_strike": [], "_repel": [], "_eat": ["fish"], "_offer": ["fish"], "_chum": ["fish"], "_render": ["fish"],
+	"_make": ["recipe"], "_craft_book": ["book"], "_cast": ["at"], "_hook": ["at"], "_place_at": ["build", "cell"]}
+var net: Node                    # net.gd
+var net_role := ""               # "" alone, "host", or "client"
+var joined := false              # client: the host has welcomed us
+var players := {}                # peer id -> PV values. Host: each friend (plus "inp", their held keys). Client: the host.
+var host_stash := {}             # host: its own PV values while a friend's are swapped into the globals
+var cur := 1                     # whose PV values the globals hold now; 1 is the host, and the only player alone
+var in_world := false            # inside the shared part of _tick: what it says and plays, everyone hears
+var run_id := 0                  # new_run bumps it; a client that sees a new one starts the new run with the host
+var snap_t := 0.0
+var snap_seq := 0
+var interp := {}                 # client: peer id -> [from, to, seconds]: positions glide between snapshots
+var panel_key := 0               # client: hash of what the side panel shows; a snapshot rebuilds it only on a change
+var rejected := 0                # host: a friend's messages refused (unknown action, bad arguments)
+var ticks := 0                   # _tick calls (a client must make none)
+var rebuilds := 0                # side-panel rebuilds (a snapshot that changes nothing it shows must not cause one)
+var other_tex := ""              # the texture key the other player was last drawn with, and how often (net test)
+var other_draws := 0
+var left_msg := ""               # client: why it went back to the title
 
 
 func _ready() -> void:
@@ -359,6 +394,13 @@ func _ready() -> void:
 	station_vb.custom_minimum_size.x = 560   # room for a recipe's name beside its slots and button
 	station_box.add_child(station_vb)
 
+	net = load("res://net.gd").new()
+	net.name = "Net"
+	add_child(net)
+	multiplayer.peer_disconnected.connect(_friend_gone)
+	multiplayer.connected_to_server.connect(func(): if net_role == "client": _s_hello.rpc_id(1, PROTO))
+	multiplayer.server_disconnected.connect(func(): _leave.call_deferred("Your friend's game has closed. You are back on your own."))
+	multiplayer.connection_failed.connect(func(): _leave.call_deferred("Could not reach your friend's game."))
 	new_run()
 	if not _testing():
 		_apply_window()
@@ -372,7 +414,9 @@ func _ready() -> void:
 	elif "--shot" in args:
 		_shot(args[args.find("--shot") + 1])
 	elif _net_mode():
-		add_child(load("res://nettest.gd").new())   # net test and by-hand modes, see nettest.gd
+		var nt: Node = load("res://nettest.gd").new()   # net test and by-hand modes, see nettest.gd
+		nt.name = "NetTest"
+		add_child(nt)
 
 
 func new_run() -> void:
@@ -428,6 +472,7 @@ func new_run() -> void:
 	power_ok = false
 	alive = true
 	dirty = true
+	_carry_friends()
 	say("You wake on a pile of rubbish. The current already has you.")
 	say("Walk to the edge and press {act} to grab what drifts close. Everything you build is owed for.")
 
@@ -514,6 +559,15 @@ func keymap() -> Dictionary:
 	return m
 
 func say(t: String) -> void:
+	# host: a friend's own messages go to them only, the world's go to everyone; sent before the key names are filled in,
+	# so each machine names its own keys
+	if net_role == "host" and not players.is_empty():
+		if cur != 1:
+			_c_say.rpc_id(cur, t)
+			return
+		if in_world:
+			for id in players:
+				_c_say.rpc_id(id, t)
 	t = t.format(keymap())   # messages name keys as {act}, {strike} ... so rebinding keeps them true
 	# the same message again bumps a counter instead of filling the log
 	var last := lines[-1] if lines.size() > 0 else ""
@@ -583,11 +637,12 @@ var _dt_draw := 0.0
 func _process(dt: float) -> void:
 	_dt_draw = dt
 	_border_tick(dt)
-	if alive and modal == null:
+	if net_role == "client":
+		_client_frame(dt)
+	elif alive and (modal == null or _net_live()):   # alone, a menu pauses the world; with a friend aboard it runs on
 		_tick(dt)
-		cast_t += dt
-		for pp in pops:
-			pp.t += dt
+	if net_role == "host":
+		_send_snaps(dt)
 	_audio_tick(dt)
 	_guide_tick(dt)
 	pops = pops.filter(func(pp): return pp.t < 1.6)
@@ -633,6 +688,14 @@ func _process(dt: float) -> void:
 
 
 func _tick(dt: float) -> void:
+	# only the host (or a player alone) runs this; what the world says here, every player hears
+	ticks += 1
+	in_world = true
+	_sim(dt)
+	in_world = false
+
+
+func _sim(dt: float) -> void:
 	run_t += dt
 	clock += dt
 	if clock >= DAY_LEN + NIGHT_LEN:
@@ -677,15 +740,128 @@ func _tick(dt: float) -> void:
 
 	_networks(dt)
 	_machines(dt)
-	if not alive or modal != null:
+	if not alive or (modal != null and not _net_live()):
 		return
 
-	# movement, kept on the raft
+	# each player walks and steers from their own keys; one helmsman, so the turns just add up
+	var turn := _each(func(m: int) -> float: return _walk(m, dt))
+	_steer(dt, turn)
+	_sea(dt)
+	if not alive:
+		return
+
+	# salvage sits in the water; the raft travels through it, so it appears ahead and falls behind
+	spawn_t -= dt * drift.length() / 0.85
+	if spawn_t <= 0.0:
+		spawn_t = randf_range(0.8, 1.8)
+		var ahead := -drift.normalized()
+		var r := randf()
+		var rare := 3.0 if running("screw") else 1.0
+		var k := "wood"
+		if r < 0.02 * rare: k = "crate"
+		elif r < 0.02 * rare + 0.05: k = "bottle"
+		elif r < 0.30: k = "scrap"
+		elif r < 0.58: k = "weed"
+		debris.append({"p": ahead * 13.0 + ahead.orthogonal() * randf_range(-7.0, 7.0), "k": k, "hook": false,
+			"ghost": sanity < 40.0 and randf() < 0.25})
+	for m in misses:
+		m.t += dt
+		m.g += drift * dt
+	misses = misses.filter(func(m): return m.t < m.cd + 0.5)
+	var nets := []
+	for c in tiles:
+		if tiles[c].s == "net":
+			nets.append(Vector2(c))
+	for i in range(debris.size() - 1, -1, -1):
+		var d = debris[i]
+		if d.hook:
+			# a cast hook is in the air for d.cd seconds (the debris drifts on meanwhile), then the line reels it in
+			# to whoever hooked it. a bare-handed grab has no cd, so it comes straight in.
+			d.ct = float(d.get("ct", 0.0)) + dt
+			if d.ct < float(d.get("cd", 0.0)):
+				d.p += drift * dt
+				continue
+			var own := _owner(d)
+			var to: Vector2 = pos if own == cur else players[own].pos
+			d.p = d.p.move_toward(to, 5.0 * dt)
+			if d.p.distance_to(to) < 0.4:
+				debris.remove_at(i)
+				in_world = false
+				_as(own, _collect.bind(d))   # what it turns out to be is news for whoever hooked it
+				in_world = true
+		else:
+			d.p += drift * dt
+			# a net hauls in anything drifting through its reach (4 tiles), before it can bump the raft
+			var netted := false
+			for np in nets:
+				netted = netted or d.p.distance_to(np) < 4.0
+			if netted:
+				debris.remove_at(i)
+				if not d.ghost:
+					net_hauls += 1
+					if net_hauls % 5 == 1:
+						say("The net hauls in %s." % ("junk" if d.k == "wood" else d.k))
+					sfx("salvage", 0.6)
+					_collect(d)
+			elif tiles.has(cell(d.p)):
+				# it bumps the raft and slides along the edge; nothing comes aboard by itself
+				var side := drift.normalized().orthogonal()
+				d.p += side * (1.0 if d.p.dot(side) >= 0.0 else -1.0) * 2.0 * dt - drift * dt * 0.7
+			elif d.p.length() > 17.0:
+				debris.remove_at(i)
+
+	_each(func(_m: int) -> float: return _fish(dt))
+
+	# the thing beneath
+	if gnaw == null:
+		gnaw_t -= dt
+		if gnaw_t <= 0.0:
+			gnaw = {"c": tiles.keys().pick_random(), "t": 12.0 if running("sonar") else 6.0, "hits": 0, "biting": false}
+			say("Something large settles under the raft. Stand by it and press {repel}.")
+			sfx("beneath", 2.0)
+	else:
+		gnaw.t -= dt
+		if gnaw.t <= 0.0:
+			gnaw.t = 1.4
+			gnaw.biting = true
+			sfx("gnaw")
+			var c: Vector2i = gnaw.c
+			if tiles.has(c):
+				tiles[c].hp -= 1
+			if not tiles.has(c) or tiles[c].hp <= 0:
+				gnaw = null
+				gnaw_t = _gnaw_interval()
+				_lose_tile(c)
+			elif running("shockhull"):
+				charge = maxf(0.0, charge - 15.0)
+				_drive_off("The coil cracks. Something recoils into the dark.")
+			elif count_s("spikes") > 0 and randf() < 0.25:
+				_drive_off("It catches itself on the spikes and sinks away.")
+
+
+func _each(f: Callable) -> float:
+	# f(held keys) as each player in turn, the host first, outside the shared world; returns the sum of what f returns.
+	# A machine whose menu is open stands its player still (alone the whole world waits instead, see _sim).
+	in_world = false
+	var sum: float = f.call(0 if modal != null else _keys_held())
+	for id in players.keys():
+		sum += _as(id, f.bind(int(players[id].inp)))
+	in_world = true
+	return sum
+
+
+func _keys_held() -> int:
+	# this machine's walk keys as a mask: 1 up, 2 down, 4 left, 8 right
+	return int(held("up")) | int(held("down")) << 1 | int(held("left")) << 2 | int(held("right")) << 3
+
+
+func _walk(m: int, dt: float) -> float:
+	# the acting player's walk, kept on the raft, and the helm; returns how they steer (-1 port, 1 starboard)
 	var v := Vector2.ZERO
-	if held("up"): v += Vector2(-1, -1)
-	if held("down"): v += Vector2(1, 1)
-	if held("left"): v += Vector2(-0.5, 0.5)
-	if held("right"): v += Vector2(0.5, -0.5)
+	if m & 1: v += Vector2(-1, -1)
+	if m & 2: v += Vector2(1, 1)
+	if m & 4: v += Vector2(-0.5, 0.5)
+	if m & 8: v += Vector2(0.5, -0.5)
 	if helm:
 		v = Vector2.ZERO   # at the helm A and D steer (below); the player stays put
 	if v != Vector2.ZERO:
@@ -715,71 +891,18 @@ func _tick(dt: float) -> void:
 		say("Nothing left to steer with. You let go of the helm.")
 	var turn := 0.0
 	if helm:
-		if held("left"): turn -= 1.0
-		if held("right"): turn += 1.0
-	_steer(dt, turn)
-	_sea(dt)
-	if not alive:
-		return
+		if m & 4: turn -= 1.0
+		if m & 8: turn += 1.0
+	return turn
 
-	# salvage sits in the water; the raft travels through it, so it appears ahead and falls behind
+
+func _fish(dt: float) -> float:
+	# the acting player's line: the hook's cooldown, the cast in the air, and the bite
 	hook_cd -= dt
-	spawn_t -= dt * drift.length() / 0.85
-	if spawn_t <= 0.0:
-		spawn_t = randf_range(0.8, 1.8)
-		var ahead := -drift.normalized()
-		var r := randf()
-		var rare := 3.0 if running("screw") else 1.0
-		var k := "wood"
-		if r < 0.02 * rare: k = "crate"
-		elif r < 0.02 * rare + 0.05: k = "bottle"
-		elif r < 0.30: k = "scrap"
-		elif r < 0.58: k = "weed"
-		debris.append({"p": ahead * 13.0 + ahead.orthogonal() * randf_range(-7.0, 7.0), "k": k, "hook": false,
-			"ghost": sanity < 40.0 and randf() < 0.25})
-	for m in misses:
-		m.t += dt
-		m.g += drift * dt
-	misses = misses.filter(func(m): return m.t < m.cd + 0.5)
-	var nets := []
-	for c in tiles:
-		if tiles[c].s == "net":
-			nets.append(Vector2(c))
-	for i in range(debris.size() - 1, -1, -1):
-		var d = debris[i]
-		if d.hook:
-			# a cast hook is in the air for d.cd seconds (the debris drifts on meanwhile), then the line reels it in.
-			# a bare-handed grab has no cd, so it comes straight in.
-			d.ct = float(d.get("ct", 0.0)) + dt
-			if d.ct < float(d.get("cd", 0.0)):
-				d.p += drift * dt
-				continue
-			d.p = d.p.move_toward(pos, 5.0 * dt)
-			if d.p.distance_to(pos) < 0.4:
-				debris.remove_at(i)
-				_collect(d)
-		else:
-			d.p += drift * dt
-			# a net hauls in anything drifting through its reach (4 tiles), before it can bump the raft
-			var netted := false
-			for np in nets:
-				netted = netted or d.p.distance_to(np) < 4.0
-			if netted:
-				debris.remove_at(i)
-				if not d.ghost:
-					net_hauls += 1
-					if net_hauls % 5 == 1:
-						say("The net hauls in %s." % ("junk" if d.k == "wood" else d.k))
-					sfx("salvage", 0.6)
-					_collect(d)
-			elif tiles.has(cell(d.p)):
-				# it bumps the raft and slides along the edge; nothing comes aboard by itself
-				var side := drift.normalized().orthogonal()
-				d.p += side * (1.0 if d.p.dot(side) >= 0.0 else -1.0) * 2.0 * dt - drift * dt * 0.7
-			elif d.p.length() > 17.0:
-				debris.remove_at(i)
-
-	# fishing
+	cast_t += dt
+	for pp in pops:
+		pp.t += dt
+	pops = pops.filter(func(pp): return pp.t < 1.6)
 	if fish_state == 1:
 		fish_t -= dt
 		if fish_t <= 0.0:
@@ -802,32 +925,7 @@ func _tick(dt: float) -> void:
 		if fish_t <= 0.0:
 			fish_state = 0
 			say("It lets go.")
-
-	# the thing beneath
-	if gnaw == null:
-		gnaw_t -= dt
-		if gnaw_t <= 0.0:
-			gnaw = {"c": tiles.keys().pick_random(), "t": 12.0 if running("sonar") else 6.0, "hits": 0, "biting": false}
-			say("Something large settles under the raft. Stand by it and press {repel}.")
-			sfx("beneath", 2.0)
-	else:
-		gnaw.t -= dt
-		if gnaw.t <= 0.0:
-			gnaw.t = 1.4
-			gnaw.biting = true
-			sfx("gnaw")
-			var c: Vector2i = gnaw.c
-			if tiles.has(c):
-				tiles[c].hp -= 1
-			if not tiles.has(c) or tiles[c].hp <= 0:
-				gnaw = null
-				gnaw_t = _gnaw_interval()
-				_lose_tile(c)
-			elif running("shockhull"):
-				charge = maxf(0.0, charge - 15.0)
-				_drive_off("The coil cracks. Something recoils into the dark.")
-			elif count_s("spikes") > 0 and randf() < 0.25:
-				_drive_off("It catches itself on the spikes and sinks away.")
+	return 0.0
 
 
 func _networks(dt: float) -> void:
@@ -1062,6 +1160,12 @@ func _lose_tile(c: Vector2i) -> void:
 	if tiles.is_empty():
 		_end("The last plank went down, and you with it.")
 		return
+	for id in [1] + players.keys():
+		_as(id, _step_off.bind(c))
+
+
+func _step_off(c: Vector2i) -> void:
+	# the acting player, if they stood on the tile that went: onto the nearest one, hurt
 	if cell(pos) == c:
 		var best: Vector2i = tiles.keys()[0]
 		for k in tiles:
@@ -1135,6 +1239,17 @@ func _land(id: String) -> void:
 	for k in f.drops:
 		res[k] += f.drops[k]
 	add_debt((3.0 if f.ab else 1.0) * (1.0 + 0.25 * tithes), f.n)   # it charges more once it has been paid
+	if cur != 1:
+		_c_caught.rpc_id(cur, id)   # the bestiary is each machine's own: the friend's game writes it down
+	else:
+		_caught(id)
+	if f.ab:
+		sanity = maxf(0.0, sanity - 3.0)
+
+
+func _caught(id: String) -> void:
+	# a catch into this machine's bestiary: news the first time
+	var f = D.FISH[id]
 	if not id in meta.bestiary:
 		meta.bestiary.append(id)
 		new_entries += 1
@@ -1143,8 +1258,6 @@ func _land(id: String) -> void:
 		sfx("discover")
 	else:
 		say("Caught: %s." % f.n)
-	if f.ab:
-		sanity = maxf(0.0, sanity - 3.0)
 
 
 # ---------- player actions ----------
@@ -1192,17 +1305,17 @@ func _unhandled_input(e: InputEvent) -> void:
 		elif kc == K("workshop"): _workshop()
 		elif kc == K("act"):
 			if rod == 0:
-				_grab()
+				_act("_grab")
 			else:
-				_cast()
-		elif kc == K("strike"): _strike()
-		elif kc == K("repel"): _repel()
+				_act("_cast", [uniso(get_viewport().get_mouse_position() / SCALE)])
+		elif kc == K("strike"): _act("_strike")
+		elif kc == K("repel"): _act("_repel")
 		elif kc == K("bestiary"): _show_bestiary()
 		elif kc == K("mute"): _toggle_mute()
 
 
 func _grab() -> void:
-	# No rod yet: lean out and take what has drifted within arm's reach.
+	# No rod yet: lean out and take what has drifted within arm's reach. It comes in to whoever took it.
 	var best = null
 	for d in debris:
 		if not d.hook and d.p.distance_to(pos) < 1.9 and (best == null or d.p.distance_to(pos) < best.p.distance_to(pos)):
@@ -1211,34 +1324,27 @@ func _grab() -> void:
 		say("Nothing within arm's reach. Walk to the edge and wait for it to drift close.")
 		return
 	best.hook = true
+	best.own = cur
 	sfx("hook")
 
 
+func _hook_at(g: Vector2):
+	# the salvage under a click, if any
+	for d in debris:
+		if not d.hook and d.p.distance_to(g) < 0.9:
+			return d
+	return null
+
+
 func _click(g: Vector2) -> void:
+	# placing and hooking change the shared run (they go through _act); a station's pop-up is this machine's own
 	if build != "":
-		_place(cell(g))
+		_act("_place_at", [build, cell(g)])
 		return
 	# salvage first, so junk drifting behind a tall machine can still be hooked
-	if rod > 0 and hook_cd <= 0.0:
-		for d in debris:
-			if not d.hook and d.p.distance_to(g) < 0.9:
-				if d.p.distance_to(pos) > 8.0:
-					say("Too far for the hook.")
-				else:
-					var air := clampf(0.22 + d.p.distance_to(pos) * 0.05, 0.25, 0.65)   # how long the hook is in the air
-					facing = 1.0 if iso(d.p).x >= iso(pos).x else -1.0
-					sfx("hook")
-					if randf() < 0.1:
-						# one cast in ten misses: the hook lands, finds nothing, and swings back empty
-						misses.append({"g": d.p, "t": 0.0, "cd": air})
-						say("The hook slips off.")
-						hook_cd = 0.9
-					else:
-						d.hook = true
-						d.ct = 0.0
-						d.cd = air
-						hook_cd = 0.5
-				return
+	if rod > 0 and hook_cd <= 0.0 and _hook_at(g) != null:
+		_act("_hook", [g])
+		return
 	# a station (bench, smelter, vat) opens its recipes; a click anywhere else puts them away
 	var was = station
 	station = _station_at(g)
@@ -1249,6 +1355,36 @@ func _click(g: Vector2) -> void:
 		return
 	if rod == 0 and station == null:
 		say("You have no line to throw. Walk to the edge and press {act} to grab what drifts close.")
+
+
+func _hook(g: Vector2) -> void:
+	# a click on salvage: the hook flies out to it, if the line is ready and it is in reach
+	var d = _hook_at(g)
+	if rod <= 0 or hook_cd > 0.0 or d == null:
+		return
+	if d.p.distance_to(pos) > 8.0:
+		say("Too far for the hook.")
+		return
+	var air := clampf(0.22 + d.p.distance_to(pos) * 0.05, 0.25, 0.65)   # how long the hook is in the air
+	facing = 1.0 if iso(d.p).x >= iso(pos).x else -1.0
+	sfx("hook")
+	if randf() < 0.1:
+		# one cast in ten misses: the hook lands, finds nothing, and swings back empty
+		misses.append({"g": d.p, "t": 0.0, "cd": air, "own": cur})
+		say("The hook slips off.")
+		hook_cd = 0.9
+	else:
+		d.hook = true
+		d.own = cur
+		d.ct = 0.0
+		d.cd = air
+		hook_cd = 0.5
+
+
+func _place_at(id: String, c: Vector2i) -> void:
+	# what the acting player is placing, put down at c
+	build = id
+	_place(c)
 
 
 func _station_at(g: Vector2):
@@ -1329,10 +1465,11 @@ func _place(c: Vector2i) -> void:
 		say("The raft answers the rudder. Stand by it and press {repel} to take the helm.")
 
 
-func _cast() -> void:
+func _cast(aim = null) -> void:
+	# aim: where the player points, in grid units (a friend's comes with the action); by default this mouse
 	if fish_state != 0:
 		return
-	var dir := uniso(get_viewport().get_mouse_position() / SCALE) - pos
+	var dir: Vector2 = (aim if aim != null else uniso(get_viewport().get_mouse_position() / SCALE)) - pos
 	bob = pos + dir.limit_length(3.0)
 	if dir.length() < 0.5 or tiles.has(cell(bob)):
 		if dir.length() > 3.0:
@@ -1379,9 +1516,12 @@ func _repel() -> void:
 	elif helm:
 		helm = false
 		say("You let go of the helm.")
+	elif at_rudder() and _helm_taken():
+		say("Your friend has the helm.")
 	elif at_rudder():
 		helm = true
-		station = null
+		if cur == 1:
+			station = null   # this machine's pop-up; a friend's game closes its own (see _c_snap)
 		build = ""
 		if fish_state != 0:
 			fish_state = 0
@@ -1543,6 +1683,9 @@ func tithe_price() -> int:
 
 func _collector() -> void:
 	sfx("tithe", 2.5)
+	if net_role == "host":
+		for id in players:   # the host chooses; the friend is told
+			_c_say.rpc_id(id, "The tithe is due. Your friend is choosing how it is paid.")
 	var ab := 0
 	for f in hold:
 		if D.FISH[f.id].ab:
@@ -1558,6 +1701,12 @@ func _collector() -> void:
 func _pay_catch() -> void:
 	# it takes what it asked for, oldest first, and the run goes on: only the lighthouse ends this
 	var need := tithe_price()
+	var ab := 0
+	for f in hold:
+		ab += 1 if D.FISH[f.id].ab else 0
+	if ab < need:
+		_collector()   # with a friend aboard the hold can change under the open choice: ask again, as it is now
+		return
 	for i in range(hold.size() - 1, -1, -1):
 		if need > 0 and D.FISH[hold[i].id].ab:
 			hold.remove_at(i)
@@ -1569,14 +1718,17 @@ func _pay_catch() -> void:
 	gnaw_t = _gnaw_interval()
 	dirty = true
 	_close_modal()
-	say("The dark water closes over what you gave it and the current eases. It will be back, and it will want %d." % tithe_price())
+	_say_all("The dark water closes over what you gave it and the current eases. It will be back, and it will want %d." % tithe_price())
 
 
 func _pay_timber() -> void:
 	var keys := tiles.keys()
 	keys.sort_custom(func(a, b): return Vector2(a).distance_to(pos) > Vector2(b).distance_to(pos))
+	var stood := [cell(pos)]   # nobody's own tile goes
+	for id in players:
+		stood.append(cell(players[id].pos))
 	for i in keys.size() / 2:
-		if keys[i] != cell(pos):
+		if not keys[i] in stood:
 			tiles.erase(keys[i])
 	debt = 40.0
 	taken = [{"l": "Left owing after the timber", "a": 40.0, "n": 0}]
@@ -1584,7 +1736,15 @@ func _pay_timber() -> void:
 	gnaw = null
 	dirty = true
 	_close_modal()
-	say("Half the raft goes down without a sound. The ledger is not clear. It is patient.")
+	_say_all("Half the raft goes down without a sound. The ledger is not clear. It is patient.")
+
+
+func _say_all(t: String) -> void:
+	# a message every player hears, from outside the world's tick
+	var w := in_world
+	in_world = true
+	say(t)
+	in_world = w
 
 
 func _pay_self() -> void:
@@ -1593,13 +1753,18 @@ func _pay_self() -> void:
 
 
 func _end(reason: String, bonus := 0) -> void:
+	# both machines show the end and earn their own marks; only the host's game may delete the run
+	if net_role == "host":
+		for id in players:
+			players[id].helm = false
+			_c_end.rpc_id(id, reason, bonus)
 	alive = false
 	helm = false
-	sfx("death", 1.5)
+	_play("death", 1.5)
 	var earned := day * 2 + new_entries * 3 + tithes * 5 + bonus
 	meta.marks += earned
 	_save()
-	if not _testing() and FileAccess.file_exists(RUN_SAVE):
+	if net_role != "client" and not _testing() and FileAccess.file_exists(RUN_SAVE):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(RUN_SAVE))   # a run you died in is gone
 	_end_screen("%s\n\nDays: %d   New bestiary entries: %d   Marks earned: %d" % [reason, day, new_entries, earned])
 
@@ -1612,7 +1777,10 @@ func _end_screen(body: String) -> void:
 			b.append([u.n + " (owned)", Callable(), true])
 		else:
 			b.append(["%s, %d marks: %s" % [u.n, u.cost, u.d], _buy.bind(id, body), meta.marks < u.cost])
-	b.append(["Cast off again", _restart, false])
+	if net_role == "client":
+		b.append(["Your friend casts off again", Callable(), true])   # the host starts the next run, and takes you along
+	else:
+		b.append(["Cast off again", _restart, false])
 	_modal("The run is over", "%s\n\nMarks to spend: %d" % [body, meta.marks], b, "set_beneath")
 
 
@@ -1681,6 +1849,373 @@ func _testing() -> bool:
 	return "--selfcheck" in a or "--playtest" in a or "--shot" in a or _net_mode()
 
 
+# ---------- two players ----------
+
+func _net_live() -> bool:
+	# a networked run with both players in it: a menu no longer pauses the world
+	return net_role == "client" or (net_role == "host" and not players.is_empty())
+
+func _me() -> int:
+	return multiplayer.get_unique_id() if net_role == "client" else 1
+
+func net_host(port := 7777, use_upnp := true) -> Dictionary:
+	var r: Dictionary = net.host(port, use_upnp)
+	if r.ok:
+		net_role = "host"
+	return r
+
+func net_join(code: String) -> bool:
+	if not net.join(code):
+		return false
+	net_role = "client"
+	joined = false
+	players.clear()
+	interp.clear()
+	return true
+
+
+func net_stop() -> void:
+	# leave the two-player run: a host plays on alone (its friend sees the game close), a client goes to the title
+	if net_role == "client":
+		_leave("You left your friend's raft.")
+		return
+	for id in players.keys():
+		_friend_gone(id)
+	net.close()
+	net_role = ""
+	host_stash = {}
+
+
+func _leave(msg: String) -> void:
+	# a client cut off from the host (or refused, or leaving): back on its own, at the title
+	if net_role != "client":
+		return
+	net.close()
+	net_role = ""
+	joined = false
+	players.clear()
+	interp.clear()
+	left_msg = msg
+	new_run()
+	say(msg)
+	if not _testing():
+		_title(msg)
+
+
+func _carry_friends() -> void:
+	# a new or loaded run: every friend aboard starts it with the host (a client sees run_id change)
+	run_id += 1
+	if net_role == "host":
+		for id in players:
+			players[id] = _fresh_player()
+
+
+func _fresh_player() -> Dictionary:
+	# a friend comes aboard on the tile farthest from the host, standing idle
+	var spot: Vector2i = tiles.keys()[0]
+	for c in tiles:
+		if Vector2(c).distance_to(pos) > Vector2(spot).distance_to(pos):
+			spot = c
+	return {"pos": Vector2(spot), "facing": -1.0, "walk_t": 0.0, "walk_phase": 0.0, "walk_amp": 0.0, "fish_state": 0,
+		"fish_t": 0.0, "marker_t": 0.0, "bob": Vector2.ZERO, "zone": 0.5, "zone_w": 0.2, "pending": "", "bait": "",
+		"cast_bait": "", "cast_t": 9.0, "hook_cd": 0.0, "build": "", "helm": false, "pops": [], "inp": 0}
+
+
+func _as(id: int, f: Callable):
+	# runs f as player id: their PV values are swapped into the globals, so the single-player code serves either player.
+	# Alone (and for the host itself) nothing is swapped.
+	if id == cur:
+		return f.call()
+	var prev := cur
+	var a: Dictionary = host_stash if prev == 1 else players[prev]
+	var b: Dictionary = host_stash if id == 1 else players[id]
+	for k in PV:
+		a[k] = get(k)
+		set(k, b[k])
+	cur = id
+	var r = f.call()
+	for k in PV:
+		b[k] = get(k)
+		set(k, a[k])
+	cur = prev
+	return r
+
+
+func _helm_taken() -> bool:
+	# one helmsman at a time: does anyone but the acting player hold it?
+	for id in [1] + players.keys():
+		if id != cur and (host_stash if id == 1 else players[id]).get("helm", false):
+			return true
+	return false
+
+
+func _owner(d: Dictionary) -> int:
+	# who hooked this salvage: it reels in to them (a friend who has gone leaves it to the host)
+	var o: int = d.get("own", 1)
+	return o if players.has(o) else 1
+
+
+func _friend_gone(id: int) -> void:
+	# host: the friend left or dropped. The run goes on; what they had on the line floats free, the helm is let go.
+	if net_role != "host" or not players.has(id):
+		return
+	players.erase(id)
+	for d in debris:
+		if d.get("own", 1) == id:
+			d.hook = false
+			for k in ["own", "ct", "cd"]:
+				d.erase(k)
+	misses = misses.filter(func(m): return m.get("own", 1) != id)
+	say("Your friend has gone. The raft is yours again.")
+
+
+func _act(n: String, args := []) -> void:
+	# every player action that changes the shared run comes through here: a client sends it to the host, which
+	# runs it as that player (_s_act); alone, or on the host, it simply runs
+	if net_role == "client":
+		_s_act.rpc_id(1, n, args)
+	else:
+		callv(n, args)
+
+
+func _act_ok(n, args, p: Dictionary) -> bool:
+	# a friend's action is untrusted: a known name, the right number and kind of arguments, and what its button checks
+	if not n is String or not ACTS.has(n) or not args is Array or args.size() != ACTS[n].size():
+		return false
+	if p.helm and n != "_repel":
+		return false   # at the helm only the key that lets go works
+	for i in args.size():
+		if not _arg_ok(ACTS[n][i], args[i]):
+			return false
+	if (n == "_offer" and count_s("altar") == 0) or (n == "_render" and count_s("vat") == 0):
+		return false
+	if (n == "_cast" and rod <= 0) or (n == "_grab" and rod > 0):
+		return false   # the act key casts with a rod and grabs without one; never the other way round
+	return true
+
+
+func _arg_ok(kind: String, a) -> bool:
+	match kind:
+		"fish": return a is String and D.FISH.has(a)
+		"recipe": return a is String and D.RECIPES.has(a)
+		"book": return a is String and D.BOOKS.has(a)
+		"build": return a is String and D.BUILD.has(a) and tier_lock(tier_of(a)) == ""
+		"at": return a is Vector2 and a.is_finite() and absf(a.x) <= 64.0 and absf(a.y) <= 64.0
+		"cell": return a is Vector2i and absi(a.x) <= 64 and absi(a.y) <= 64
+	return false
+
+
+# client -> host. The sender is always get_remote_sender_id(), never something in the message.
+
+@rpc("any_peer", "call_remote", "reliable")
+func _s_hello(v) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if net_role != "host" or players.has(id):
+		return
+	if not v is int or v != PROTO:
+		_c_refuse.rpc_id(id, "Your friend's game is a different version (messages v%d, yours v%s). You both need the same build of The Tithe." % [PROTO, str(v) if v is int else "?"])
+		get_tree().create_timer(1.0).timeout.connect(func():
+			if net.peer and multiplayer.get_peers().has(id):
+				net.peer.disconnect_peer(id))   # the refused game has usually gone by itself already
+		return
+	players[id] = _fresh_player()
+	_c_welcome.rpc_id(id, PROTO)
+	_send_snaps(0.0, id)   # a friend joining mid-run gets the run as it is
+	say("Your friend is aboard.")
+
+
+@rpc("any_peer", "call_remote", "unreliable_ordered")
+func _s_move(m) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if net_role != "host" or not players.has(id):
+		return
+	if m is int:
+		players[id].inp = m & 15
+	else:
+		rejected += 1
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _s_act(n, args) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if net_role != "host" or not players.has(id):
+		return
+	if not _act_ok(n, args, players[id]):
+		rejected += 1
+		return
+	if alive:
+		_as(id, func(): callv(n, args))
+
+
+# host -> client
+
+@rpc("authority", "call_remote", "reliable")
+func _c_welcome(v) -> void:
+	if net_role != "client":
+		return
+	if not v is int or v != PROTO:
+		_leave("Your friend's game is a different version (messages v%s, yours v%d). You both need the same build of The Tithe." % [str(v), PROTO])
+		return
+	joined = true
+	at_title = false
+	_close_modal()
+	lines.clear()
+	say("You climb aboard your friend's raft. What you catch and build is shared, and so is what it costs.")
+
+
+@rpc("authority", "call_remote", "reliable")
+func _c_refuse(msg) -> void:
+	_leave.call_deferred(str(msg))
+
+
+@rpc("authority", "call_remote", "reliable")
+func _c_say(t) -> void:
+	if t is String:
+		say(t)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _c_sfx(n, gain) -> void:
+	if n is String and (gain is float or gain is int):
+		_play(n, float(gain))
+
+
+@rpc("authority", "call_remote", "reliable")
+func _c_caught(id) -> void:
+	if id is String and D.FISH.has(id):
+		_caught(id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _c_end(reason, bonus) -> void:
+	if net_role == "client" and alive and reason is String and bonus is int:
+		_end(reason, bonus)
+
+
+func _send_snaps(dt: float, only := 0) -> void:
+	# host: the shared run and every player, ten times a second (and at once to a friend who has just come aboard)
+	if players.is_empty():
+		return
+	snap_t += dt
+	if only == 0 and snap_t < SNAP_DT:
+		return
+	snap_t = 0.0
+	snap_seq += 1
+	var s := {"seq": snap_seq}
+	for k in SNAP_W:
+		s[k] = get(k)
+	var pl := {1: {}}
+	for k in SNAP_PV:
+		pl[1][k] = get(k)
+	for id in players:
+		pl[id] = {}
+		for k in SNAP_PV:
+			pl[id][k] = players[id][k]
+	s.pl = pl
+	for id in players:
+		if only == 0 or id == only:
+			_c_snap.rpc_id(id, s)
+
+
+# reliable: a snapshot is already past ENet's MTU on a four-tile raft, and an unreliable one that size is lost whole
+# ponytail: the whole run every time; send only what changed if a big raft makes this too heavy
+@rpc("authority", "call_remote", "reliable")
+func _c_snap(s) -> void:
+	# client: take the host's word for the run. This machine's own UI (an open menu, the Workshop's page, a station's
+	# pop-up, what it is placing) is left alone; the side panel is rebuilt only if something it shows changed.
+	if net_role != "client" or not joined or not s is Dictionary or not s.get("pl") is Dictionary:
+		return
+	var was_run := run_id
+	var was_helm := helm
+	for k in SNAP_W:
+		if s.has(k):
+			set(k, s[k])
+	snap_seq = s.get("seq", 0)
+	var me := _me()
+	var pl: Dictionary = s.pl
+	for id in pl:
+		var p: Dictionary = pl[id]
+		var to := {"pos": p.pos, "walk_phase": p.walk_phase, "walk_amp": p.walk_amp}
+		var from := to
+		if id == me:
+			for k in SNAP_PV:
+				if not to.has(k):
+					set(k, p[k])
+			if interp.has(id):
+				from = {"pos": pos, "walk_phase": walk_phase, "walk_amp": walk_amp}
+		else:
+			if players.has(id):
+				from = {"pos": players[id].pos, "walk_phase": players[id].walk_phase, "walk_amp": players[id].walk_amp}
+				p.dp = players[id].get("dp", Vector2.ZERO)
+			players[id] = p
+			for k in from:
+				p[k] = from[k]
+		interp[id] = [from, to, 0.0]
+	for id in players.keys():
+		if not pl.has(id):
+			players.erase(id)
+			interp.erase(id)
+	if helm and not was_helm:   # took the helm: as on the host, nothing else is in hand
+		station = null
+		build = ""
+	if run_id != was_run:   # the host cast off again: this machine starts the new run with it
+		if not alive:
+			_close_modal()   # the end screen
+		alive = true
+		station = null
+		build = ""
+		new_entries = 0
+		lines.clear()
+		say("You wake on a pile of rubbish again, and your friend with you. The current already has you both.")
+	var key := _panel_hash()
+	if key != panel_key:
+		panel_key = key
+		dirty = true
+		if modal != null and modal.has_meta("ws"):
+			_workshop()   # the Workshop open over a stale stock: draw it again on the same page
+
+
+func _panel_hash() -> int:
+	# what the side panel and the station pop-up read: a snapshot that leaves these alone does not rebuild them
+	var books := []
+	for b in D.BOOKS:
+		books.append(health <= D.BOOKS[b].health)
+	var ts := []
+	for c in tiles:
+		ts.append([c, tiles[c].s])
+	return hash([res, water, bait, baits, hold_counts(), learned, rod, ts, steam_ok, power_ok, books])
+
+
+func _client_frame(dt: float) -> void:
+	# a client never simulates: it sends its walk keys and moves what it shows on toward the host's next word
+	if not joined:
+		return
+	_s_move.rpc_id(1, 0 if modal != null or not alive else _keys_held())
+	run_t += dt
+	cast_t += dt
+	for pp in pops:
+		pp.t += dt
+	for m in misses:
+		m.t += dt
+		m.g += drift * dt
+	for d in debris:
+		if not d.hook:
+			d.p += drift * dt
+	for id in players:
+		players[id].cast_t += dt
+	var me := _me()
+	for id in interp:
+		var e: Array = interp[id]
+		e[2] += dt
+		var f := clampf(e[2] / SNAP_DT, 0.0, 1.0)
+		for k in e[1]:
+			var v = lerp(e[0][k], e[1][k], f)
+			if id == me:
+				set(k, v)
+			elif players.has(id):
+				players[id][k] = v
+
+
 func _run_to_dict() -> Dictionary:
 	var t := {}
 	for c in tiles:
@@ -1743,9 +2278,12 @@ func _run_from_dict(d: Dictionary) -> void:
 	was_night = is_night()
 	alive = true
 	dirty = true
+	_carry_friends()
 
 
 func _save_run_file(path := RUN_SAVE, force := false) -> bool:
+	if net_role == "client":
+		return false   # the run is the host's: a friend's game never writes it
 	if _testing() and not force:
 		return false
 	var f := FileAccess.open(path, FileAccess.WRITE)
@@ -1770,9 +2308,20 @@ func _load_run_file(path := RUN_SAVE) -> bool:
 # ---------- pause menu and settings ----------
 
 func _menu() -> void:
-	_modal("Adrift", "Day %d. Debt %d of 100.\nThe game is paused while this is open." % [day, debt],
+	if net_role == "client":   # the run is the host's to save
+		_modal("Adrift", "Day %d. Debt %d of 100.\n%s" % [day, debt, _pause_note()],
+			[["Resume", _close_modal, false], ["Settings", _settings, false],
+			["Leave your friend's raft", _leave.bind("You left your friend's raft."), false], ["Quit", get_tree().quit, false]])
+		return
+	_modal("Adrift", "Day %d. Debt %d of 100.\n%s" % [day, debt, _pause_note()],
 		[["Resume", _close_modal, false], ["Save", _menu_save, false], ["Settings", _settings, false],
 		["Save and quit", _save_quit, false], ["Quit without saving", get_tree().quit, false]])
+
+
+func _pause_note() -> String:
+	if _net_live():
+		return "The raft drifts on while this is open: your friend is still out there."
+	return "The game is paused while this is open."
 
 
 func _menu_save() -> void:
@@ -1786,7 +2335,7 @@ func _save_quit() -> void:
 	get_tree().quit()
 
 
-func _title() -> void:
+func _title(note := "") -> void:
 	at_title = true
 	var b := []
 	if FileAccess.file_exists(RUN_SAVE):
@@ -1794,7 +2343,7 @@ func _title() -> void:
 	b.append(["New run", _title_new, false])
 	b.append(["Settings", _settings, false])
 	b.append(["Quit", get_tree().quit, false])
-	_modal("The Tithe", "You wake on a pile of rubbish, and the sea feeds you.\n\nEverything it gives you is written down.", b, "set_collector")
+	_modal("The Tithe", ("" if note == "" else note + "\n\n") + "You wake on a pile of rubbish, and the sea feeds you.\n\nEverything it gives you is written down.", b, "set_collector")
 
 
 func _title_continue() -> void:
@@ -1979,10 +2528,19 @@ func _btn(parent: Node, text: String, cb: Callable, disabled := false, tip := ""
 		b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	if cb.is_valid():
 		# at the helm only a modal's buttons (menu, settings, the tithe) work
-		b.pressed.connect(func(): if not helm or modal != null: cb.call())
+		b.pressed.connect(func(): if not helm or modal != null: _press(cb))
 	b.pressed.connect(sfx.bind("ui_click", 0.6))
 	parent.add_child(b)
 	return b
+
+func _press(cb: Callable) -> void:
+	# every button comes through here. A client's button that changes the shared run (an ACTS name) asks the host;
+	# the rest (menus, settings, the Workshop's pages, the bestiary) are this machine's own and run here.
+	var n := String(cb.get_method())
+	if net_role == "client" and cb.get_object() == self and ACTS.has(n):
+		_act(n, cb.get_bound_arguments())
+	else:
+		cb.call()
 
 func _text(parent: Node, t: String, head := false, size := 36, col := "") -> Label:
 	var l := Label.new()
@@ -2104,6 +2662,7 @@ func _recipe_row(parent: Node, id: String, make: bool) -> void:
 
 func _rebuild() -> void:
 	dirty = false
+	rebuilds += 1
 	for n in tabs:
 		_clear(tabs[n])
 
@@ -2299,6 +2858,7 @@ func _workshop() -> void:
 	if not _ws_ids(ws_cat).has(ws_sel):
 		ws_sel = _ws_ids(ws_cat)[0]
 	_modal("Workshop", "", [["Close", _close_modal, false]])
+	modal.set_meta("ws", true)   # a client re-renders it when a snapshot changes the stock (see _c_snap)
 	var bar := HBoxContainer.new()
 	modal_box.add_child(bar)
 	modal_box.move_child(bar, 1)
@@ -2306,7 +2866,7 @@ func _workshop() -> void:
 	var tb := _btn(bar, "What leads to what", _ws_go.bind(ws_cat, ws_sel, true), false, "", false)
 	tb.name = "view_tree"
 	_ws_mark(tb, ws_tree)
-	_word(bar, "    %s or ESC closes. The game is paused while this is open." % kname("workshop"), "66788a")
+	_word(bar, "    %s or ESC closes. %s" % [kname("workshop"), _pause_note()], "66788a")
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 24)
 	row.custom_minimum_size = Vector2(1790, 770)
@@ -2422,11 +2982,11 @@ func _ws_place(id: String) -> void:
 
 func _ws_make(id: String) -> void:
 	if D.RECIPES.has(id):
-		_make(id)
+		_act("_make", [id])
 	elif id == "gland":
-		_craft_gland()
+		_act("_craft_gland")
 	else:
-		_craft_rod()
+		_act("_craft_rod")
 	_workshop()
 
 
@@ -2608,6 +3168,19 @@ func _audio_setup() -> void:
 
 
 func sfx(n: String, gain := 1.0) -> void:
+	# routed like say(): a friend hears their own sounds and the world's
+	if net_role == "host" and not players.is_empty():
+		if cur != 1:
+			_c_sfx.rpc_id(cur, n, gain)
+			return
+		if in_world:
+			for id in players:
+				_c_sfx.rpc_id(id, n, gain)
+	_play(n, gain)
+
+
+func _play(n: String, gain := 1.0) -> void:
+	# this machine's speakers only
 	sfx_counts[n] = sfx_counts.get(n, 0) + 1
 	if muted or not sfx_streams.has(n) or meta.sfx_vol <= 0.0:
 		return
@@ -2745,6 +3318,10 @@ func _lights() -> void:
 	var p := iso(pos) + Vector2(0, -21)
 	ls.append(Vector3(p.x, p.y, 80.0))
 	cs.append(Vector3(0.9, 0.75, 0.5))
+	for id in players:   # the other player carries the same light
+		var op := iso(players[id].pos) + Vector2(0, -21)
+		ls.append(Vector3(op.x, op.y, 80.0))
+		cs.append(Vector3(0.9, 0.75, 0.5))
 	if gnaw != null:
 		# it lights the water from underneath
 		var g := iso(Vector2(gnaw.c) + Vector2(0.3, 0.3)) + Vector2(0, 21)
@@ -2765,7 +3342,7 @@ func _lights() -> void:
 			var flick := 1.0 + 0.06 * sin(run_t * 9.0 + c.x * 5.0)
 			ls.append(Vector3(q.x, q.y, LIGHT[s][1] * 1.5 * flick))
 			cs.append(Vector3(col.r, col.g, col.b))
-	var n := ls.size()
+	var n := mini(ls.size(), 8)
 	ls.resize(8)
 	cs.resize(8)
 	mat.set_shader_parameter("lights", ls)
@@ -2958,22 +3535,22 @@ func _tray_rail(t: Texture2D, x: float, y: float, w: float, h: float, src_y: flo
 		px += tw
 
 
-func _draw_player(at: Vector2, pt: Texture2D) -> void:
+func _draw_player(at: Vector2, pt: Texture2D, fc: float, phase: float, amp: float) -> void:
 	# A walk cycle for a single painting: it is cut at the coat hem into the body and the two boots, and the
-	# pieces move in turn. One cycle is two steps (walk_phase counts steps). Standing still, the cut pieces
-	# sit exactly where the whole sprite would, so nothing shows.
+	# pieces move in turn. One cycle is two steps (phase counts steps; amp eases the stride in and out; fc is
+	# -1 facing left). Standing still, the cut pieces sit exactly where the whole sprite would, so nothing shows.
 	var w := pt.get_width()
 	var h := pt.get_height()
 	var cut := int(h * 0.85)    # where the boots part (the coat hem above stays with the body)
 	var gap := int(w * 0.643)    # first column right of the gap between the boots
-	var ph := walk_phase * PI
-	var swing := sin(ph) * walk_amp                     # +1: left boot furthest forward, -1: right
-	var lift_l := maxf(0.0, cos(ph)) * walk_amp         # a boot lifts while it swings forward
-	var lift_r := maxf(0.0, -cos(ph)) * walk_amp
-	var rise := cos(ph) * cos(ph) * 2.0 * walk_amp      # the body is highest as the legs pass, lowest at full stride
+	var ph := phase * PI
+	var swing := sin(ph) * amp                     # +1: left boot furthest forward, -1: right
+	var lift_l := maxf(0.0, cos(ph)) * amp         # a boot lifts while it swings forward
+	var lift_r := maxf(0.0, -cos(ph)) * amp
+	var rise := cos(ph) * cos(ph) * 2.0 * amp      # the body is highest as the legs pass, lowest at full stride
 	var top := roundf(at.y - (h - 8) - rise)
 	var cx := -w / 2.0
-	world.draw_set_transform(Vector2(roundf(at.x), 0.0), 0.0, Vector2(facing, 1.0))
+	world.draw_set_transform(Vector2(roundf(at.x), 0.0), 0.0, Vector2(fc, 1.0))
 	# the body leans into the step and counter-swings against the front boot
 	world.draw_texture_rect_region(pt, Rect2(cx + roundf(swing * 1.0), top, w, cut), Rect2(0, 0, w, cut))
 	var rows := float(h - cut)
@@ -2982,6 +3559,40 @@ func _draw_player(at: Vector2, pt: Texture2D) -> void:
 	world.draw_texture_rect_region(pt, Rect2(cx + gap - roundf(swing * 4.0), top + cut - roundf(lift_r * 4.0), w - gap, rows),
 		Rect2(gap, cut, w - gap, rows))
 	world.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+func _rod_at(id: int) -> Array:
+	# [hand, rod tip] of player id, from where they stand and which way they face
+	var p := pos
+	var f := facing
+	if id != _me() and players.has(id):
+		p = players[id].pos
+		f = players[id].facing
+	var hand := iso(p) + Vector2(8 * f, -28)
+	return [hand, hand + Vector2(16 * f, -24)]
+
+
+func _draw_cast(id: int, fstate: int, ct: float, b: Vector2) -> Vector2:
+	# a player's rod, line and float. The cast: the float flies out in a high arc, then the line hangs slack from the
+	# rod tip; when something pulls, it snaps taut and trembles. Returns where the float is drawn.
+	var r := _rod_at(id)
+	var hand: Vector2 = r[0]
+	var tip: Vector2 = r[1]
+	world.draw_line(hand, tip, Color("6e4a34"), 2.0)   # the rod
+	var fly := clampf(ct / 0.5, 0.0, 1.0)
+	var bob_at := tip.lerp(iso(b), fly) + Vector2(0, -sin(fly * PI) * 50.0)
+	if fly >= 1.0 and fstate == 1:
+		bob_at.y += roundf(sin(run_t * 3.0))
+	var sag := 18.0 if fstate == 1 else 3.0 + sin(run_t * 45.0) * 2.0
+	var ctrl := (tip + bob_at) / 2.0 + Vector2(0, lerpf(-26.0, sag, fly))
+	var pts := PackedVector2Array()
+	for k in 15:
+		var f := k / 14.0
+		pts.append((tip.lerp(ctrl, f).lerp(ctrl.lerp(bob_at, f), f)).round())
+	world.draw_polyline(pts, Color("cfc8b0"), 1.0)
+	world.draw_rect(Rect2(bob_at.round() - Vector2(1, 3), Vector2(3, 3)), Color("c8502a"))
+	world.draw_rect(Rect2(bob_at.round() - Vector2(1, 4), Vector2(3, 1)), Color("cfc8b0"))
+	return bob_at
 
 
 func _make_caustic_layer() -> void:
@@ -3122,7 +3733,17 @@ func _draw_world() -> void:
 			var pt: Texture2D = tex.player
 			# smoothed position: the sprite glides between tiles instead of stepping a pixel at a time
 			draw_pos = draw_pos.lerp(iso(pos), clampf(_dt_draw * 20.0, 0.0, 1.0)) if draw_pos != Vector2.ZERO else iso(pos)
-			_draw_player(draw_pos, pt)
+			_draw_player(draw_pos, pt, facing, walk_phase, walk_amp)
+		for id in players:
+			# the other player: the second avatar, in the same depth order, smoothed the same way
+			var o: Dictionary = players[id]
+			if cell(o.pos) == c:
+				var okey := "pirate_bald_player"
+				var dp: Vector2 = o.get("dp", Vector2.ZERO)
+				o.dp = dp.lerp(iso(o.pos), clampf(_dt_draw * 20.0, 0.0, 1.0)) if dp != Vector2.ZERO else iso(o.pos)
+				_draw_player(o.dp, tex[okey], o.facing, o.walk_phase, o.walk_amp)
+				other_tex = okey
+				other_draws += 1
 
 	# wires sag between everything electrical
 	var er := _runs("pow")
@@ -3146,13 +3767,15 @@ func _draw_world() -> void:
 				var ep := iso(Vector2(c)) + Vector2(sin(run_t * 2.0 + k * 2.4) * 7.0 + k - 2.0, -36.0 - life * 52.0)
 				world.draw_rect(Rect2(ep.round(), Vector2(1, 1)), Color("f4d67a") if life < 0.5 else Color("e8552a"))
 
-	# salvage on the line: the rod, and a line that flies out in an arc to the debris, then holds it and reels in
-	var sal_hand := iso(pos) + Vector2(8 * facing, -28)
-	var sal_tip := sal_hand + Vector2(16 * facing, -24)
+	# salvage on the line: the rod, and a line that flies out in an arc to the debris, then holds it and reels in.
+	# each line comes from the rod of the player who threw it.
 	for d in debris:
 		var cdv: float = float(d.get("cd", 0.0))
 		if not d.hook or cdv <= 0.0:
 			continue
+		var rod2 := _rod_at(d.get("own", 1))
+		var sal_hand: Vector2 = rod2[0]
+		var sal_tip: Vector2 = rod2[1]
 		world.draw_line(sal_hand, sal_tip, Color("6e4a34"), 2.0)   # the rod
 		var target := iso(d.p) + Vector2(0, roundf(sin(run_t * 2.0 + d.p.x * 3.0)))
 		var fly := clampf(float(d.get("ct", 0.0)) / cdv, 0.0, 1.0)
@@ -3167,6 +3790,9 @@ func _draw_world() -> void:
 		world.draw_rect(Rect2(hp.round() - Vector2(1, 1), Vector2(3, 3)), Color("0a0f14"))   # the hook
 		world.draw_rect(Rect2(hp.round(), Vector2(1, 1)), Color("cfc8b0"))
 	for m in misses:
+		var rod3 := _rod_at(m.get("own", 1))
+		var sal_hand: Vector2 = rod3[0]
+		var sal_tip: Vector2 = rod3[1]
 		var land := iso(m.g)
 		var hp3: Vector2
 		if m.t < m.cd:
@@ -3183,26 +3809,13 @@ func _draw_world() -> void:
 		world.draw_polyline(pts3, Color("cfc8b0"), 1.0)
 		world.draw_rect(Rect2(hp3.round() - Vector2(1, 1), Vector2(3, 3)), Color("0a0f14"))
 		world.draw_rect(Rect2(hp3.round(), Vector2(1, 1)), Color("cfc8b0"))
+	for id in players:   # the other player's float and line
+		var o: Dictionary = players[id]
+		if o.fish_state != 0:
+			_draw_cast(id, o.fish_state, o.cast_t, o.bob)
 	var bob_at := iso(bob)   # where the bobber is drawn; catches rise from here
 	if fish_state != 0:
-		var hand := iso(pos) + Vector2(8 * facing, -28)
-		var tip := hand + Vector2(16 * facing, -24)
-		world.draw_line(hand, tip, Color("6e4a34"), 2.0)   # the rod
-		# the cast: the float flies out in a high arc, then the line hangs slack from the rod tip.
-		# when something pulls, it snaps taut and trembles.
-		var fly := clampf(cast_t / 0.5, 0.0, 1.0)
-		bob_at = tip.lerp(iso(bob), fly) + Vector2(0, -sin(fly * PI) * 50.0)
-		if fly >= 1.0 and fish_state == 1:
-			bob_at.y += roundf(sin(run_t * 3.0))
-		var sag := 18.0 if fish_state == 1 else 3.0 + sin(run_t * 45.0) * 2.0
-		var ctrl := (tip + bob_at) / 2.0 + Vector2(0, lerpf(-26.0, sag, fly))
-		var pts := PackedVector2Array()
-		for k in 15:
-			var f := k / 14.0
-			pts.append((tip.lerp(ctrl, f).lerp(ctrl.lerp(bob_at, f), f)).round())
-		world.draw_polyline(pts, Color("cfc8b0"), 1.0)
-		world.draw_rect(Rect2(bob_at.round() - Vector2(1, 3), Vector2(3, 3)), Color("c8502a"))
-		world.draw_rect(Rect2(bob_at.round() - Vector2(1, 4), Vector2(3, 1)), Color("cfc8b0"))
+		bob_at = _draw_cast(_me(), fish_state, cast_t, bob)
 	if fish_state == 2:
 		var o := (iso(pos) + Vector2(-54, -80)).round()
 		world.draw_rect(Rect2(o - Vector2(2, 2), Vector2(112, 14)), Color("cfc8b0"))
