@@ -279,9 +279,31 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 - Choices to overrule if wanted: friend joining closes the host's code screen; on Join only ESC goes back (B is a hex digit); hosting continues the saved run if there is one.
 - Not proven: a join between two real PCs (Windows Firewall may block the first one); version mismatch on the Join screen; Copy button; the no-Tailscale branch on a PC without it.
 
-### Next: checkpoint 5 (T9 net play test, then T10 export)
+### Checkpoint 5: PASS (2026-11-27)
 
-- IN PROGRESS: one agent in `.claude/worktrees/mp5`. See the overnight rulings above.
+- T9: `--net-playtest` (two bots, 120 game-seconds each). Found and fixed four bugs: a friend's strike judged late (`PROTO` now 2); every join wiped the "You climb aboard" line; a join onto a raft with no tiles; a cast taking bait that was gone.
+- Whole build, run by the lead from source: `SELFCHECK OK, died on day 2`; `NETSELFCHECK OK` with `tailscale join: passed`; `NETPLAYTEST OK`, stock identical on both sides; `--playtest 300` ISSUE kinds station-button, station-click.
+- T10: exported to `TheTithe-build\TheTithe.exe`. The previous exe is kept as `TheTithe-before-multiplayer.exe`. On the exported exe: title and lobby screenshots rendered; `--net-selfcheck` printed `NETSELFCHECK OK`. Save hashes unchanged throughout.
+- Judgement calls left as they are: after a silent drop a rejoin is refused for 5-9 s; a friend joining on the end screen sees a frozen raft; the friend's fishing marker updates 10 times a second; only the friend hears the tithe sound their own catch triggers.
+
+### Acceptance criteria
+
+| AC | State |
+|----|-------|
+| AC1 host and join | Proven on one PC, two processes, through the lobby |
+| AC2 direct connection | **Rewritten under D3** (Tailscale address in the code) and proven by a join to this PC's own address. The original public-IP/UPnP wording is not met |
+| AC3 one world, AC4 shared hold, AC5 second avatar | Proven, with breaking changes |
+| AC6 single player | Self-check and playtest match the baseline. Single player did change on purpose: the helm (user's request) |
+| AC7 tray | Proven (checkpoint 1) |
+| AC8 nothing destroyed | Proven (save-guard test) |
+
+### Left for the user
+
+1. Set up the connection with the friend.
+2. Allow the game in Windows Firewall when asked, then one real join between two PCs.
+3. Upload the new exe to the GitHub release (the friend's copy must be the same build). Not done: publishing needs a yes.
+4. By hand: title, New run (only if the current save can go), craft a plank, Escape, close; try the helm and the lobby.
+5. Not pushed, not merged into `main`. Worktrees `.claude/worktrees/{helm-0a110c0,mp3,mp4,mp5}` hold only applied copies and can be removed.
 
 ## Plan review (findings from a fresh reviewer, and what was done with each)
 
