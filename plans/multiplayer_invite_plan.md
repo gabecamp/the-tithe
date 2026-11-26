@@ -303,7 +303,7 @@ These need the user's answer before the tasks named. Ask them with the picker, o
 2. Allow the game in Windows Firewall when asked, then one real join between two PCs.
 3. Upload the new exe to the GitHub release (the friend's copy must be the same build). Not done: publishing needs a yes.
 4. By hand: title, New run (only if the current save can go), craft a plank, Escape, close; try the helm and the lobby.
-5. Not pushed, not merged into `main`. Worktrees `.claude/worktrees/{helm-0a110c0,mp3,mp4,mp5}` hold only applied copies and can be removed.
+5. Branch pushed and merged into local `main` (2026-11-27, user's yes); `main` itself not pushed. Spare worktrees removed.
 
 Final launch checks (2026-11-27): plain start from source and of the exported exe (no test flags) with no script errors and save hashes unchanged; the old save's keys all still load; no Windows Firewall rule exists yet for the game, so the first real join needs Allow.
 
