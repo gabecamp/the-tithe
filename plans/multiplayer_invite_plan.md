@@ -75,7 +75,7 @@ Line numbers are from the current `main.gd` (3,593 lines). Re-check them at T0, 
 Every task touches `main.gd`, so they cannot share a checkpoint without sharing a file. Tasks run in the order below. A task in the same checkpoint may run at the same time only if its line range does not overlap another's.
 
 **T0 Baseline and backup (checkpoint 0, runs alone, before anything else).**
-- Copy the whole `the-tithe` folder to `C:\Users\Gabe\Downloads\the-tithe_baseline` (no git repo exists, so this is the only restore point).
+- The project is now a git repo on `main` (github.com/gabecamp/the-tithe, release v0.1.0). Create a branch `multiplayer` for this work. The baseline commit on `main` is the restore point. Do not commit to `main` during this plan.
 - Run `--selfcheck` and `--playtest 300` on the untouched code. Save each output to `C:\Users\Gabe\AppData\Local\Temp\claude\47e33b8acb84346c\e4989b41-1368-4e6f-a96f-071d7e6ba3f8\scratchpad\baseline_*.txt`. These are the AC6 baseline.
 - Check `TheTithe.tmp*` is absent from `TheTithe-build` and `Downloads`. Record the result.
 - Proof: the backup folder exists, and both baseline files exist.
@@ -142,7 +142,7 @@ Every task touches `main.gd`, so they cannot share a checkpoint without sharing 
 
 ## Checkpoints
 
-Build one at a time. Run the check, commit, write the result under Progress, then start the next. There is no git repo, so "commit" means: copy the changed project to `C:\Users\Gabe\Downloads\the-tithe_checkpoint_<n>` after the check passes. That copy is the restore point for the next checkpoint.
+Build one at a time. Run the check, commit on the `multiplayer` branch, write the result under Progress, then start the next. A failed checkpoint is undone with `git reset --hard` to the last checkpoint commit, but only after the user confirms that a destructive reset is wanted. Never reset without that confirmation.
 
 **Checkpoint 0: baseline.** T0. Check: the backup and both baseline files exist.
 
