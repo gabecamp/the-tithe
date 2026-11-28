@@ -123,6 +123,7 @@ var drift := Vector2(0.6, 0.6)   # how the sea moves past the raft, per second
 var sea_off := Vector2.ZERO
 var wpos := Vector2.ZERO    # where the raft is on the sea, in tiles
 var light := Vector2(300, 0)   # where the lighthouse really is
+var at_door := false         # alongside it last tick, so the shut door is said once
 var wreck = null            # {"w": Vector2, "t": float} or null
 var wreck_t := 60.0
 var fogs := []              # [{"w": Vector2, "r": float}]
@@ -1047,7 +1048,7 @@ func _make(id: String) -> void:
 	# a button can be a frame stale (the boiler may just have burned the last wood), so check again here
 	var r: Dictionary = D.RECIPES[id]
 	if r.has("book") and not learned.has(r.book):
-		say("Locked. Make %s first; it costs %d health." % [D.BOOKS[r.book].n, D.BOOKS[r.book].health])
+		say("Locked. Write %s first, in the Workshop ({workshop}) under Books; it costs %d health." % [D.BOOKS[r.book].n, D.BOOKS[r.book].health])
 		return
 	if not afford(r.cost) or not station_up(r.at):
 		dirty = true
@@ -1131,7 +1132,12 @@ func _sea(dt: float) -> void:
 		say("The fog closes over the raft. Your thoughts go soft at the edges.")
 		sfx("beneath", 0.6)
 	# the lighthouse is a real place, and it can be reached
-	if (light - wpos).length() < 3.0:
+	# but its door stays shut until the tithe has been paid once
+	var at_lamp := (light - wpos).length() < 3.0
+	if at_lamp and tithes == 0 and not at_door:
+		say("You come alongside the lighthouse. The door will not give. Your name is not in its ledger until you have paid the tithe once.")
+	at_door = at_lamp
+	if at_lamp and tithes > 0:
 		_end("You tie up at the lighthouse. The door is open. In the lamp room there is a ledger and a pen, and your name on the last line with the sum left blank. You write: paid. Nothing stops you.", 15)
 
 
@@ -2852,7 +2858,7 @@ func _recipe_row(parent: Node, id: String, make: bool) -> void:
 	var name_l := _word(v, r.n, "cfc8b0" if ok else "66788a")
 	var state_t := "%s: %s" % [where, "ready" if ok else "short"]
 	if locked:
-		state_t = "locked: make %s first (costs %d health)" % [D.BOOKS[r.book].n, D.BOOKS[r.book].health]
+		state_t = "locked: write %s in the Workshop" % D.BOOKS[r.book].n
 	elif down != "":
 		state_t = down
 	var state_l := _word(v, state_t, "7ae0b0" if ok else "c8502a")
@@ -2976,6 +2982,8 @@ func _ws_ids(cat: String) -> Array:
 		return D.RECIPES.keys()
 	if cat == "Tackle":
 		return ["rod1", "rod2", "rod3", "gland"]
+	if cat == "Books":
+		return D.BOOKS.keys()
 	var out := []
 	for id in D.BUILD:
 		if D.BUILD[id].cat == cat:
@@ -2991,6 +2999,8 @@ func _ws_have(id: String) -> bool:
 		return rod >= id.to_int()
 	if id == "gland":
 		return baits.gland > 0
+	if D.BOOKS.has(id):
+		return learned.has(id)
 	if id == "tile" or id == "hull":
 		for c in tiles:
 			if tiles[c].k == ("plank" if id == "tile" else "hull"):
@@ -3011,6 +3021,20 @@ func _ws_info(id: String) -> Dictionary:
 		if r.out > 1:
 			o.d += " Makes %d at a time." % r.out
 		o.state = _station_word(r.at)
+		if r.has("book") and not learned.has(r.book):
+			o.lock = "Locked. Write %s first: it is here in the Workshop, under Books." % D.BOOKS[r.book].n
+			o.state = "locked"
+	elif D.BOOKS.has(id):
+		var bk: Dictionary = D.BOOKS[id]
+		o.n = bk.n
+		o.cost = bk.cost
+		o.d = bk.d
+		o.tags = "Writing it takes %d health." % bk.health
+		if learned.has(id):
+			o.state = "have"
+		elif health <= bk.health:
+			o.lock = "Writing it would finish you. Eat and drink first."
+			o.state = "weak"
 	elif id.begins_with("rod"):
 		var n := id.to_int()
 		o.n = D.ROD[n].n
@@ -3092,7 +3116,7 @@ func _ws_list(row: Node) -> void:
 	var cats := VBoxContainer.new()
 	cats.custom_minimum_size.x = 330
 	row.add_child(cats)
-	for cat in ["Parts", "Tackle"] + D.CATS:
+	for cat in ["Parts", "Tackle", "Books"] + D.CATS:
 		var ids: Array = _ws_ids(cat).filter(func(id): return not id in JOBS)
 		var b := _btn(cats, cat, _ws_go.bind(cat, "", false), false, "", false)
 		b.name = "cat_" + cat
@@ -3190,6 +3214,8 @@ func _ws_make(id: String) -> void:
 		_act("_make", [id])
 	elif id == "gland":
 		_act("_craft_gland")
+	elif D.BOOKS.has(id):
+		_act("_craft_book", [id])
 	else:
 		_act("_craft_rod")
 	_workshop()
@@ -4172,9 +4198,20 @@ func _selfcheck() -> void:
 	assert(station == Vector2i(0, 0) and station_box.visible and station_vb.find_child("make_plate", true, false) != null)
 	_click(Vector2(1, 1))
 	assert(station == null)
-	for cat in ["Parts", "Tackle"] + D.CATS:
+	for cat in ["Parts", "Tackle", "Books"] + D.CATS:
 		_ws_go(cat, "", false)
 		assert(modal != null and modal.find_child("ws_act", true, false) != null or D.RECIPES.get(ws_sel, {}).get("at", "") != "", "no action for " + ws_sel)
+	# a book is written from the Workshop, and until then what it teaches reads as locked
+	assert(_ws_info("pipe").state == "locked")
+	res.ink = 1
+	res.bone = 2
+	res.plank = 1
+	var hp := health
+	_ws_go("Books", "smelting", false)
+	modal.find_child("ws_act", true, false).pressed.emit()
+	assert(learned == ["smelting"] and health < hp and _ws_info("smelting").state == "have" and _ws_info("pipe").state != "locked")
+	learned = []
+	health = hp
 	_ws_go("Steam", "boiler", true)
 	assert(modal.find_child("node_boiler", true, false) != null and modal.find_child("ws_act", true, false) == null)
 	ws_tree = false
@@ -4351,6 +4388,10 @@ func _selfcheck() -> void:
 	_close_modal()
 	alive = true
 	light = wpos + Vector2(1, 0)
+	tithes = 0
+	_sea(0.1)
+	assert(alive and at_door, "the lighthouse door opened with no tithe paid")
+	tithes = 1
 	_sea(0.1)
 	assert(not alive)
 	print("SELFCHECK OK, died on day ", day)
@@ -4459,7 +4500,7 @@ func _shot(path: String) -> void:
 			_ws_go("Steam", "boiler", false)
 		"tree":
 			_ws_go("Steam", "boiler", true)
-		"tackle", "hull", "refining", "power", "wrong", "parts":
+		"tackle", "books", "hull", "refining", "power", "wrong", "parts":
 			_ws_go(screen.capitalize(), "", false)   # any one-word Workshop category
 		"station":
 			clock = 20.0
