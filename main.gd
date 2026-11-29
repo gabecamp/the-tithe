@@ -5,6 +5,7 @@ extends Control
 const D = preload("res://data.gd")
 const SCALE := 2                      # world renders at 960x540, shown at 2x in a 1080 window
 const ORIGIN := Vector2(345, 248)     # raft centre in low-res pixels
+const VIEW_SEA := Rect2(8, 8, 616, 420)   # the open sea, low-res: left of the side panel's frame, above the tray's
 const SAVE := "user://tithe.cfg"
 const DAY_LEN := 150.0
 const NIGHT_LEN := 75.0
@@ -129,7 +130,11 @@ var wreck_t := 60.0
 var fogs := []              # [{"w": Vector2, "r": float}]
 var fog_t := 100.0
 var in_fog := false
-var tithes := 0             # how many times the tithe has been paid this run
+var isle := {"w": Vector2.ZERO, "m": false, "lock": false, "lamp": Vector2i.ZERO}   # the Dead Lamp: where it is, moored, re-moor lock, its cell
+var land := {}              # Vector2i -> shade: island ground while moored. Never in tiles, so nothing is built or gnawed there
+var view := Vector2.ZERO    # this machine's view shift in whole low-res pixels (iso and uniso both use it): moored, it frames the island
+var view_f := Vector2.ZERO  # the same, eased and unrounded
+var tithes := 0            # how many times the tithe has been paid this run
 var at_title := false
 var rebind := ""            # the action waiting for a key press in the Controls screen
 var cast_t := 9.0         # seconds since the cast: drives the line's arc
@@ -160,7 +165,7 @@ var sfx_counts := {}         # how often each sound fired (read by the play-test
 # Two players on one raft (net.gd holds the peer). The host simulates and writes everything; a client sends what its
 # player does and draws what the host sends. Each player's own state is the PV variables: the host keeps its own in the
 # globals and a friend's in players, and swaps a friend's in (_as) to run the same single-player code for them.
-const PROTO := 2                 # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
+const PROTO := 3               # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
 const SNAP_DT := 0.1             # seconds between snapshots
 const PV := ["pos", "facing", "walk_t", "walk_phase", "walk_amp", "fish_state", "fish_t", "marker_t", "bob", "zone", "zone_w",
 	"pending", "bait", "cast_bait", "cast_t", "hook_cd", "build", "helm", "pops"]
@@ -168,10 +173,10 @@ const SNAP_PV := ["pos", "facing", "walk_phase", "walk_amp", "fish_state", "mark
 	"hook_cd", "helm", "pops"]   # what a snapshot carries per player
 const SNAP_W := ["tiles", "debris", "res", "hold", "baits", "water", "rod", "hunger", "thirst", "sanity", "health", "debt",
 	"debt_rate", "clock", "run_t", "day", "gnaw", "gnaw_t", "misses", "taken", "heading", "drift", "sea_off", "wpos", "light",
-	"wreck", "fogs", "in_fog", "steam_sup", "steam_dem", "steam_ok", "pow_sup", "pow_dem", "power_ok", "charge", "cap", "weight",
+	"wreck", "fogs", "in_fog", "isle", "land", "steam_sup", "steam_dem", "steam_ok", "pow_sup", "pow_dem", "power_ok", "charge", "cap", "weight",
 	"buoy", "tithes", "learned", "run_id"]   # the shared run, as a snapshot carries it
 # What a friend may ask the host to do, and the kind of each argument. Anything else is refused (see _act_ok).
-const ACTS := {"_drink": [], "_eat_ration": [], "_cycle_bait": [], "_craft_rod": [], "_craft_gland": [], "_grab": [],
+const ACTS := {"_drink": [], "_eat_ration": [], "_cycle_bait": [], "_craft_rod": [], "_craft_gland": [], "_craft_compass": [], "_grab": [],
 	"_strike": ["mark"], "_repel": [], "_eat": ["fish"], "_offer": ["fish"], "_chum": ["fish"], "_render": ["fish"],
 	"_make": ["recipe"], "_craft_book": ["book"], "_cast": ["at"], "_hook": ["at"], "_place_at": ["build", "cell"]}
 var net: Node                    # net.gd
@@ -452,6 +457,8 @@ func new_run() -> void:
 	wreck_t = 60.0
 	fogs.clear()
 	fog_t = 100.0
+	isle = _new_isle(Vector2.ZERO)
+	land.clear()
 	tithes = 0
 	taken.clear()
 	station = null
@@ -481,11 +488,11 @@ func new_run() -> void:
 # ---------- helpers ----------
 
 func iso(p: Vector2) -> Vector2:
-	return ORIGIN + Vector2((p.x - p.y) * 48.0, (p.x + p.y) * 24.0)
+	return ORIGIN + view + Vector2((p.x - p.y) * 48.0, (p.x + p.y) * 24.0)
 
 func uniso(s: Vector2) -> Vector2:
-	var a := (s.x - ORIGIN.x) / 48.0
-	var b := (s.y - ORIGIN.y) / 24.0
+	var a := (s.x - ORIGIN.x - view.x) / 48.0
+	var b := (s.y - ORIGIN.y - view.y) / 24.0
 	return Vector2((a + b) / 2.0, (b - a) / 2.0)
 
 func cell(p: Vector2) -> Vector2i:
@@ -647,6 +654,15 @@ func _process(dt: float) -> void:
 	_audio_tick(dt)
 	_guide_tick(dt)
 	pops = pops.filter(func(pp): return pp.t < 1.6)
+	if station != null and not tiles.has(cell(pos)):
+		station = null   # walked ashore: a station's pop-up is worked only from the raft
+		dirty = true
+	# the view eases toward framing the island (and back after casting off), in whole pixels so the art stays crisp
+	var vt := _view_target()
+	view_f = view_f.lerp(vt, 1.0 - exp(-4.0 * dt))
+	if view_f.distance_to(vt) < 0.5:
+		view_f = vt
+	view = view_f.round()
 	if dirty:
 		_rebuild()
 	var b := "none"
@@ -876,10 +892,10 @@ func _walk(m: int, dt: float) -> float:
 		var before := pos
 		var step := v * 3.0 * dt
 		var nx := Vector2(pos.x + step.x, pos.y)
-		if tiles.has(cell(nx)):
+		if _walkable(cell(nx)):
 			pos = nx
 		var ny := Vector2(pos.x, pos.y + step.y)
-		if tiles.has(cell(ny)):
+		if _walkable(cell(ny)):
 			pos = ny
 		walk_phase += pos.distance_to(before) / 0.5   # one step per half tile
 	if not shot_walk:
@@ -1069,7 +1085,166 @@ func can_steer() -> bool:
 	return count_s("sail") > 0 and count_s("rudder") > 0
 
 
+# ---------- the Dead Lamp ----------
+
+func _new_isle(from: Vector2) -> Dictionary:
+	# one island, 60 to 90 lengths out in any direction; it never moves or goes
+	return {"w": from + Vector2.from_angle(randf_range(-PI, PI)) * randf_range(60.0, 90.0), "m": false, "lock": false,
+		"lamp": Vector2i.ZERO}
+
+
+func _walkable(c: Vector2i) -> bool:
+	# raft or rock; the lamp stands on its own cell
+	return tiles.has(c) or (land.has(c) and c != isle.lamp)
+
+
+func _isle_touches() -> bool:
+	for c in land:
+		for n in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+			if tiles.has(c + n):
+				return true
+	return false
+
+
+func _lay_isle() -> void:
+	# 6 x 6 of rock beyond the raft's side that faces the island, against the tile that reaches furthest that way.
+	# Every tile is behind that edge, so the rock never overlaps the raft, and one cell of it shares the tile's edge.
+	land.clear()
+	if tiles.is_empty():
+		return
+	var dir: Vector2 = isle.w - wpos
+	var s := Vector2i(1 if dir.x >= 0.0 else -1, 0) if absf(dir.x) >= absf(dir.y) else Vector2i(0, 1 if dir.y >= 0.0 else -1)
+	var b := Vector2i(-s.y, s.x)
+	var e: Vector2i = tiles.keys()[0]
+	var best := -INF
+	for c in tiles:
+		var k: float = Vector2(c).dot(Vector2(s)) * 1000.0 + Vector2(c).dot(dir.normalized())
+		if k > best:
+			best = k
+			e = c
+	# sideways, the six columns may sit anywhere that still covers the edge tile: take the place whose raft-and-rock
+	# outline is narrowest on screen (then shortest), so a starting raft and its island fit in the view together
+	var sc := func(c: Vector2i) -> Vector2: return Vector2(c.x - c.y, c.x + c.y)
+	var raft := Rect2(sc.call(e), Vector2.ZERO)
+	for c in tiles:
+		raft = raft.expand(sc.call(c))
+	var lo := -2
+	var score := INF
+	for j0 in range(-5, 1):
+		var r := raft
+		for k in [[1, j0], [6, j0], [1, j0 + 5], [6, j0 + 5]]:
+			r = r.expand(sc.call(e + s * k[0] + b * k[1]))
+		if r.size.x * 1000.0 + r.size.y < score:
+			score = r.size.x * 1000.0 + r.size.y
+			lo = j0
+	for i in range(1, 7):
+		for j in range(lo, lo + 6):
+			var c: Vector2i = e + s * i + b * j
+			land[c] = chash(c) % 3
+	isle.lamp = e + s * 6 + b * (lo + 2)   # the far side, at its middle
+
+
+func _moor() -> void:
+	isle.m = true
+	_lay_isle()
+	helm = false   # tied up: nobody steers until someone casts off
+	for id in players:
+		players[id].helm = false
+	dirty = true
+	if can_steer():
+		say("The raft grinds against rock and holds: the Dead Lamp. Walk ashore. Take the helm to cast off.")
+	else:
+		say("The raft grinds against rock and holds: the Dead Lamp. Walk ashore. {repel} at the edge by the rock pushes off.")
+	sfx("discover", 0.5)
+
+
+func _all_aboard() -> bool:
+	# every player on a raft tile (the acting player's pos is in the globals; the others are read as _helm_taken does)
+	for id in [1] + players.keys():
+		var p: Vector2 = pos if id == cur else (host_stash if id == 1 else players[id]).pos
+		if not tiles.has(cell(p)):
+			return false
+	return true
+
+
+func _by_shore() -> bool:
+	# the acting player on a raft tile beside the rock
+	if not tiles.has(cell(pos)):
+		return false
+	for c in land:
+		if c != isle.lamp and Vector2(c).distance_to(pos) < 1.5:
+			return true
+	return false
+
+
+func _cast_off() -> bool:
+	if not _all_aboard():
+		say("Someone is still ashore. Everyone aboard before you cast off.")
+		return false
+	isle.m = false
+	isle.lock = true   # until the raft has stood more than 6 lengths off
+	land.clear()
+	dirty = true
+	var t := "You cast off from the Dead Lamp."
+	if cur == 1:
+		_say_all(t)
+	else:
+		_as(1, _say_all.bind(t))   # the host hears a friend's cast-off too
+	return true
+
+
+func _ashore() -> bool:
+	# the acting player stands on the island: fishing, building and stations wait until they are back aboard
+	if tiles.has(cell(pos)):
+		return false
+	say("You are ashore. Step back onto the raft for that.")
+	return true
+
+
+func _to_ground() -> void:
+	# the acting player, if what they stood on has gone: onto the nearest raft tile or rock
+	if _walkable(cell(pos)) or tiles.is_empty():
+		return
+	var best: Vector2i = tiles.keys()[0]
+	for k in tiles.keys() + land.keys():
+		if _walkable(k) and Vector2(k).distance_to(pos) < Vector2(best).distance_to(pos):
+			best = k
+	pos = Vector2(best)
+
+
+func _view_target() -> Vector2:
+	# moored: the least shift that brings raft, rock and the lamp's sprite inside VIEW_SEA; along an axis where they
+	# cannot fit (a very large raft), this machine's own player is centred instead. Not moored: no shift.
+	if not isle.m or land.is_empty():
+		return Vector2.ZERO
+	var box := Rect2(iso(Vector2(land.keys()[0])) - view, Vector2.ZERO)
+	for c in tiles.keys() + land.keys():
+		var o := iso(Vector2(c)) - view
+		box = box.expand(o + Vector2(-48, -24)).expand(o + Vector2(48, 39))   # the cell's top and its side face
+	var lo := iso(Vector2(isle.lamp)) - view
+	box = box.expand(lo + Vector2(-40, -116)).expand(lo + Vector2(40, 0))   # the lamp's sprite stands 114 px over its cell
+	var me := iso(pos) - view
+	var t := Vector2.ZERO
+	for a in 2:
+		if box.size[a] <= VIEW_SEA.size[a]:
+			t[a] = clampf(0.0, VIEW_SEA.position[a] - box.position[a], VIEW_SEA.end[a] - box.end[a])
+		else:
+			t[a] = VIEW_SEA.get_center()[a] - me[a]
+	return t.round()
+
+
+func _keep_ashore() -> void:
+	# the raft lost tiles while moored: if the rock no longer touches it, lay it again against what is left
+	if isle.m and not _isle_touches():
+		_lay_isle()
+	for id in [1] + players.keys():
+		_as(id, _to_ground)
+
+
 func _steer(dt: float, turn: float) -> void:
+	if isle.m:
+		drift = Vector2.ZERO   # tied up at the Dead Lamp: the sea stands still around the raft
+		return
 	if can_steer():
 		heading += turn * 0.9 * dt
 	else:
@@ -1099,7 +1274,7 @@ func _sea(dt: float) -> void:
 		wreck_t = randf_range(90.0, 150.0)
 		var ang := heading + (1.0 if randf() < 0.5 else -1.0) * randf_range(0.5, 1.3)
 		wreck = {"w": wpos + Vector2.from_angle(ang) * 22.0, "t": 150.0}
-		say("A wreck on the horizon, %s: the pale pip on the compass. It will not float long." % bearing(wreck.w))
+		say(("A wreck on the horizon, %s: the pale pip on the compass. It will not float long." % bearing(wreck.w)) if has_compass() else "A wreck on the horizon. It will not float long.")
 		sfx("discover", 0.5)
 	if wreck != null:
 		wreck.t -= dt
@@ -1119,7 +1294,7 @@ func _sea(dt: float) -> void:
 	if fog_t <= 0.0:
 		fog_t = randf_range(110.0, 170.0)
 		fogs.append({"w": wpos + Vector2.from_angle(heading + randf_range(-0.35, 0.35)) * 26.0, "r": randf_range(6.0, 8.5)})
-		say("Fog ahead: the dark pip on the compass. Things stand in it that are not there.")
+		say("Fog ahead%s. Things stand in it that are not there." % (": the dark pip on the compass" if has_compass() else ""))
 	var was_in := in_fog
 	in_fog = false
 	for i in range(fogs.size() - 1, -1, -1):
@@ -1137,17 +1312,47 @@ func _sea(dt: float) -> void:
 	if at_lamp and tithes == 0 and not at_door:
 		say("You come alongside the lighthouse. The door will not give. Your name is not in its ledger until you have paid the tithe once.")
 	at_door = at_lamp
+	# the Dead Lamp: within 4 lengths the raft ties up; once cast off, it must stand more than 6 off before it can again
+	var di: float = (isle.w - wpos).length()
+	if isle.lock and di > 6.0:
+		isle.lock = false
+	if not isle.m and not isle.lock and di < 4.0:
+		_moor()
 	if at_lamp and tithes > 0:
 		_end("You tie up at the lighthouse. The door is open. In the lamp room there is a ledger and a pen, and your name on the last line with the sum left blank. You write: paid. Nothing stops you.", 15)
 
 
+func has_compass() -> bool:
+	return learned.has("compass")   # kept with the books: saved, synced and reset like them
+
+
+func _craft_compass() -> void:
+	if has_compass() or not afford(D.COMPASS.cost) or not station_up("bench"):
+		dirty = true
+		return
+	pay(D.COMPASS.cost)
+	learned.append("compass")
+	dirty = true
+	say("The needle swings, then settles on something. You have a compass.")
+	sfx("craft")
+
+
 func _nav_line() -> String:
-	var t := "Lighthouse %d lengths, %s" % [int((light - wpos).length()), bearing(light)]
-	if wreck != null:
-		t += "     Wreck %s" % bearing(wreck.w)
+	# without a compass there are no bearings, only what you can tell by looking
+	var t := PackedStringArray()
+	if has_compass():
+		t.append("Lighthouse %d lengths, %s" % [int((light - wpos).length()), bearing(light)])
+		if wreck != null:
+			t.append("Wreck %s" % bearing(wreck.w))
+		if not isle.m:
+			t.append("Dead Lamp %d lengths, %s" % [int((isle.w - wpos).length()), bearing(isle.w)])
+	else:
+		t.append("No compass: {workshop}, Tackle".format(keymap()))
+	if isle.m:
+		t.append("Moored at the Dead Lamp")
 	if in_fog:
-		t += "     IN FOG"
-	return t
+		t.append("IN FOG")
+	return "     ".join(t)
 
 
 func _gnaw_interval() -> float:
@@ -1168,6 +1373,7 @@ func _lose_tile(c: Vector2i) -> void:
 		return
 	for id in [1] + players.keys():
 		_as(id, _step_off.bind(c))
+	_keep_ashore()
 
 
 func _step_off(c: Vector2i) -> void:
@@ -1324,6 +1530,8 @@ func _unhandled_input(e: InputEvent) -> void:
 
 func _grab() -> void:
 	# No rod yet: lean out and take what has drifted within arm's reach. It comes in to whoever took it.
+	if _ashore():
+		return
 	var best = null
 	for d in debris:
 		if not d.hook and d.p.distance_to(pos) < 1.9 and (best == null or d.p.distance_to(pos) < best.p.distance_to(pos)):
@@ -1346,6 +1554,11 @@ func _hook_at(g: Vector2):
 
 func _click(g: Vector2) -> void:
 	# placing and hooking change the shared run (they go through _act); a station's pop-up is this machine's own
+	if _ashore():
+		if station != null:
+			station = null
+			dirty = true
+		return
 	if build != "":
 		_act("_place_at", [build, cell(g)])
 		return
@@ -1368,7 +1581,7 @@ func _click(g: Vector2) -> void:
 func _hook(g: Vector2) -> void:
 	# a click on salvage: the hook flies out to it, if the line is ready and it is in reach
 	var d = _hook_at(g)
-	if rod <= 0 or hook_cd > 0.0 or d == null:
+	if rod <= 0 or hook_cd > 0.0 or d == null or _ashore():
 		return
 	if d.p.distance_to(pos) > 8.0:
 		say("Too far for the hook.")
@@ -1421,6 +1634,12 @@ func stations() -> Array:
 func _place(c: Vector2i) -> void:
 	var b: Dictionary = D.BUILD[build]
 	var cost: Dictionary = b.cost
+	if _ashore():
+		return
+	if land.has(c):
+		say("Nothing is built on the island.")
+		sfx("ui_deny")
+		return
 	if not afford(cost):
 		say("Not enough: needs %s." % cost_str(cost))
 		sfx("ui_deny")
@@ -1475,11 +1694,11 @@ func _place(c: Vector2i) -> void:
 
 func _cast(aim = null) -> void:
 	# aim: where the player points, in grid units (a friend's comes with the action); by default this mouse
-	if fish_state != 0:
+	if fish_state != 0 or _ashore():
 		return
 	var dir: Vector2 = (aim if aim != null else uniso(get_viewport().get_mouse_position() / SCALE)) - pos
 	bob = pos + dir.limit_length(3.0)
-	if dir.length() < 0.5 or tiles.has(cell(bob)):
+	if dir.length() < 0.5 or tiles.has(cell(bob)) or land.has(cell(bob)):
 		if dir.length() > 3.0:
 			say("Your line only reaches three tiles. Walk to the edge of the raft to fish.")
 		else:
@@ -1509,10 +1728,10 @@ func _cast(aim = null) -> void:
 func _strike(seen := -1.0) -> void:
 	# seen: the marker as the striking player's screen showed it. A friend's screen is a snapshot or more behind the
 	# host, so the strike is judged where they saw the marker (at most half a second back), not where it is by now
-	if fish_state != 2:
+	if fish_state != 2 or _ashore():
 		return
 	fish_state = 0
-	var mt := clampf(seen, marker_t - 0.5, marker_t) if seen >= 0.0 else marker_t
+	var mt :=clampf(seen, marker_t - 0.5, marker_t) if seen >= 0.0 else marker_t
 	if absf(pingpong(mt * 1.6, 1.0) - zone) <= zone_w / 2.0:
 		_land(pending)
 	else:
@@ -1533,6 +1752,8 @@ func _repel() -> void:
 	elif at_rudder() and _helm_taken():
 		say("Your friend has the helm.")
 	elif at_rudder():
+		if isle.m and not _cast_off():
+			return   # moored: taking the helm casts off, and only with everyone aboard
 		helm = true
 		if cur == 1:
 			station = null   # this machine's pop-up; a friend's game closes its own (see _c_snap)
@@ -1542,6 +1763,8 @@ func _repel() -> void:
 			say("You reel in.")
 		dirty = true
 		say("You take the helm. {left} steers to port, {right} to starboard. {repel} lets go.")
+	elif isle.m and not can_steer() and _by_shore():
+		_cast_off()   # no sail and rudder: shove off from the edge by the rock, so nobody is stranded
 	elif gnaw != null:
 		say("Get closer to where it is chewing.")
 	elif can_steer():
@@ -1744,6 +1967,7 @@ func _pay_timber() -> void:
 	for i in keys.size() / 2:
 		if not keys[i] in stood:
 			tiles.erase(keys[i])
+	_keep_ashore()
 	debt = 40.0
 	taken = [{"l": "Left owing after the timber", "a": 40.0, "n": 0}]
 	tithes += 1
@@ -2249,7 +2473,11 @@ func _run_to_dict() -> Dictionary:
 	var t := {}
 	for c in tiles:
 		t["%d,%d" % [c.x, c.y]] = tiles[c]
-	return {"tiles": t, "pos": [pos.x, pos.y], "res": res, "hold": hold, "baits": baits, "bait": bait,
+	var ld := {}
+	for c in land:
+		ld["%d,%d" % [c.x, c.y]] = land[c]
+	return {"isle": {"w": [isle.w.x, isle.w.y], "m": isle.m, "lock": isle.lock, "lamp": [isle.lamp.x, isle.lamp.y]}, "land": ld,
+		"tiles": t, "pos": [pos.x, pos.y], "res": res, "hold": hold, "baits": baits, "bait": bait,
 		"hunger": hunger, "thirst": thirst, "sanity": sanity, "health": health, "debt": debt, "water": water,
 		"rod": rod, "clock": clock, "run_t": run_t, "day": day, "gnaw_t": gnaw_t, "new_entries": new_entries,
 		"charge": charge, "fuel_t": fuel_t, "tm": tm, "heading": heading, "guide_step": guide_step, "learned": learned,
@@ -2297,6 +2525,16 @@ func _run_from_dict(d: Dictionary) -> void:
 	if d.has("wpos"):
 		wpos = Vector2(d.wpos[0], d.wpos[1])
 		light = Vector2(d.light[0], d.light[1])
+	land.clear()
+	if d.get("isle") is Dictionary:
+		var i: Dictionary = d.isle
+		isle = {"w": Vector2(i.w[0], i.w[1]), "m": bool(i.m), "lock": bool(i.lock), "lamp": Vector2i(int(i.lamp[0]), int(i.lamp[1]))}
+		for k in d.get("land", {}):
+			var xy: PackedStringArray = k.split(",")
+			land[Vector2i(int(xy[0]), int(xy[1]))] = int(d.land[k])
+	else:
+		isle = _new_isle(wpos)   # a save from before the islands: one is out there now
+	_to_ground()
 	wreck = null
 	fogs.clear()
 	debris.clear()
@@ -2915,7 +3153,7 @@ func _rebuild() -> void:
 	for id in D.RECIPES:
 		_recipe_row(mk, id, false)
 	_text(mk, "Plank and rope are made in the tray, bottom left. The rest are made at their station: click it on the raft. {workshop} opens the Workshop, where everything you can build is.".format(keymap()), false, 36, "66788a")
-	_text(mk, "{walk} walk. No rod: {act} grabs salvage within reach. With a rod: click salvage to hook it, aim and press {act} to cast, {strike} to strike. {repel} drives off what is under the raft. With a sail and a rudder, {repel} by the rudder takes the helm: {left} steers to port, {right} to starboard, and you can do nothing else until {repel} lets go. On the compass: bright pip the lighthouse, pale pip a wreck, dark pip fog. ESC for the menu.".format(keymap()))
+	_text(mk, "{walk} walk. No rod: {act} grabs salvage within reach. With a rod: click salvage to hook it, aim and press {act} to cast, {strike} to strike. {repel} drives off what is under the raft. With a sail and a rudder, {repel} by the rudder takes the helm: {left} steers to port, {right} to starboard, and you can do nothing else until {repel} lets go. A compass (Workshop, Tackle; made at the sorting bench) gives bearings. On the compass: bright pip the lighthouse, pale pip a wreck, dark pip fog, green pip the Dead Lamp. Come within reach of the Dead Lamp and the raft ties up: walk ashore, and take the helm to cast off (with no sail and rudder, {repel} at the edge by the rock). ESC for the menu.".format(keymap()))
 
 	# the tray: what is made by hand, and what you are placing
 	_clear(tray)
@@ -2981,7 +3219,7 @@ func _ws_ids(cat: String) -> Array:
 	if cat == "Parts":
 		return D.RECIPES.keys()
 	if cat == "Tackle":
-		return ["rod1", "rod2", "rod3", "gland"]
+		return ["rod1", "rod2", "rod3", "gland", "compass"]
 	if cat == "Books":
 		return D.BOOKS.keys()
 	var out := []
@@ -3001,6 +3239,8 @@ func _ws_have(id: String) -> bool:
 		return baits.gland > 0
 	if D.BOOKS.has(id):
 		return learned.has(id)
+	if id == "compass":
+		return has_compass()
 	if id == "tile" or id == "hull":
 		for c in tiles:
 			if tiles[c].k == ("plank" if id == "tile" else "hull"):
@@ -3049,6 +3289,14 @@ func _ws_info(id: String) -> Dictionary:
 		o.n = "Gland bait"
 		o.cost = {"gland": 1}
 		o.d = "Draws aberrations. Costs sanity to use."
+	elif id == "compass":
+		o.n = D.COMPASS.n
+		o.cost = D.COMPASS.cost
+		o.d = D.COMPASS.d
+		if has_compass():
+			o.state = "have"
+		else:
+			o.state = _station_word("bench")
 	else:
 		var b: Dictionary = D.BUILD[id]
 		o.n = b.n
@@ -3216,6 +3464,8 @@ func _ws_make(id: String) -> void:
 		_act("_craft_gland")
 	elif D.BOOKS.has(id):
 		_act("_craft_book", [id])
+	elif id == "compass":
+		_act("_craft_compass")
 	else:
 		_act("_craft_rod")
 	_workshop()
@@ -3884,6 +4134,30 @@ func _web(seed_v: int) -> ImageTexture:
 	return ImageTexture.create_from_image(img)
 
 
+func _rock(c: Vector2i) -> void:
+	# island ground, a flat placeholder: slate on a dark cliff face, nothing like the planks
+	var o := iso(Vector2(c))
+	world.draw_colored_polygon(PackedVector2Array([o + Vector2(-48, 0), o + Vector2(0, 24), o + Vector2(0, 39), o + Vector2(-48, 15)]), Color("3a2a3a"))
+	world.draw_colored_polygon(PackedVector2Array([o + Vector2(0, 24), o + Vector2(48, 0), o + Vector2(48, 15), o + Vector2(0, 39)]), Color("1a1530"))
+	var top := PackedVector2Array([o + Vector2(0, -24), o + Vector2(48, 0), o + Vector2(0, 24), o + Vector2(-48, 0), o + Vector2(0, -24)])
+	world.draw_colored_polygon(top, Color("3a4654"))
+	var h := chash(c)
+	for k in 3 + int(land[c]):
+		var sp := o + Vector2(float(h / (7 + k * 13) % 50) - 25.0, float(h / (11 + k * 17) % 20) - 10.0)
+		world.draw_rect(Rect2(sp.round(), Vector2(3, 1)), Color("66788a"))
+	world.draw_polyline(top, Color("0a0f14"), 1.0)
+
+
+func _draw_lamp(c: Vector2i) -> void:
+	# the Dead Lamp, darkened; without its art, a plain dark post
+	var o := iso(Vector2(c)).round()
+	if tex.has("deadlamp"):
+		var lt: Texture2D = tex.deadlamp
+		world.draw_texture(lt, (o - Vector2(lt.get_width() / 2.0, lt.get_height() - 8)).round(), Color(0.62, 0.62, 0.7))
+	else:
+		world.draw_rect(Rect2(o + Vector2(-8, -72), Vector2(16, 72)), Color("0a0f14"))
+
+
 func _draw_world() -> void:
 	for i in 220:
 		var p := Vector2(fmod(i * 7.31, 30.0), fmod(i * 3.77, 30.0)) + sea_off
@@ -3929,9 +4203,12 @@ func _draw_world() -> void:
 		var at2 := (iso(gb) - Vector2(bs2.x / 2.0, bs2.y * 0.55 - rise2 * 10.0)).round()
 		world.draw_texture_rect(bt, Rect2(at2, bs2), false, Color(0.7, 0.85, 0.9, 0.9))
 	# deck first (it is flat, so nothing on it can be hidden by a later tile), then what stands on it
-	var keys := tiles.keys()
+	var keys := tiles.keys() + land.keys()   # the island's rock is walked on too, so it joins the same depth order
 	keys.sort_custom(func(a, b): return a.x + a.y < b.x + b.y)
 	for c in keys:
+		if land.has(c):
+			_rock(c)
+			continue
 		var t = tiles[c]
 		var mod := Color.WHITE.darkened((max_hp(c) - t.hp) * (0.7 / max_hp(c)))
 		if gnaw != null and gnaw.c == c and gnaw.biting and fmod(run_t, 0.4) < 0.2:
@@ -3940,7 +4217,7 @@ func _draw_world() -> void:
 	for c in keys:
 		# clutter collects on bare tiles: about one in three, always the same one
 		var hsh := chash(c)
-		if tiles[c].s == "" and hsh % 3 == 0:
+		if tiles.has(c) and tiles[c].s == "" and hsh % 3 == 0:
 			var ct: Texture2D = tex["clutter_%d" % (hsh / 3 % 7)]
 			var off := Vector2(float(hsh / 21 % 31) - 15.0, float(hsh / 441 % 13) - 6.0)
 			world.draw_texture(ct, (iso(Vector2(c)) + off - ct.get_size() / 2.0).round())
@@ -3958,8 +4235,10 @@ func _draw_world() -> void:
 
 	var pc := cell(pos)
 	for c in keys:
-		if tiles[c].s != "":
+		if tiles.has(c) and tiles[c].s != "":
 			_machine(c)
+		if c == isle.lamp and land.has(c):
+			_draw_lamp(c)
 		if c == pc:
 			var pt: Texture2D = tex.player
 			# smoothed position: the sprite glides between tiles instead of stepping a pixel at a time
@@ -4112,23 +4391,25 @@ func _draw_world() -> void:
 	if in_fog:
 		world.draw_rect(Rect2(0, 0, 990, 560), Color(0.62, 0.70, 0.66, 0.22))
 
-	# compass: which way the raft is going; amber once you can steer it
-	var cc := Vector2(46, 150)
-	var pips := [[light, Color("f4d67a")]]
-	if wreck != null:
-		pips.append([wreck.w, Color("cfc8b0")])
-	for fg in fogs:
-		pips.append([fg.w, Color("5d3a6e")])
-	for pp2 in pips:
-		var dv: Vector2 = (pp2[0] - wpos).normalized()
-		var sdir := Vector2(dv.x - dv.y, (dv.x + dv.y) * 0.5).normalized()
-		world.draw_rect(Rect2((cc + sdir * 23.0 - Vector2(2, 2)).round(), Vector2(5, 5)), pp2[1])
-	var way := Vector2(cos(heading) - sin(heading), (cos(heading) + sin(heading)) * 0.5).normalized()
-	var ccol := Color("e89a3c") if can_steer() else Color("66788a")
-	world.draw_arc(cc, 18.0, 0.0, TAU, 24, Color("1b5560"), 1.0)
-	world.draw_line(cc - way * 8.0, cc + way * 15.0, ccol, 2.0)
-	world.draw_line(cc + way * 15.0, cc + way * 9.0 + way.orthogonal() * 5.0, ccol, 2.0)
-	world.draw_line(cc + way * 15.0, cc + way * 9.0 - way.orthogonal() * 5.0, ccol, 2.0)
+	# compass: which way the raft is going; amber once you can steer it. Nothing until one is made.
+	if has_compass():
+		var cc := Vector2(46, 150)
+		var pips := [[light, Color("f4d67a")]]
+		if wreck != null:
+			pips.append([wreck.w, Color("cfc8b0")])
+		for fg in fogs:
+			pips.append([fg.w, Color("5d3a6e")])
+		pips.append([isle.w, Color("7ae0b0")])   # the Dead Lamp
+		for pp2 in pips:
+			var dv: Vector2 = (pp2[0] - wpos).normalized()
+			var sdir := Vector2(dv.x - dv.y, (dv.x + dv.y) * 0.5).normalized()
+			world.draw_rect(Rect2((cc + sdir * 23.0 - Vector2(2, 2)).round(), Vector2(5, 5)), pp2[1])
+		var way := Vector2(cos(heading) - sin(heading), (cos(heading) + sin(heading)) * 0.5).normalized()
+		var ccol := Color("e89a3c") if can_steer() else Color("66788a")
+		world.draw_arc(cc, 18.0, 0.0, TAU, 24, Color("1b5560"), 1.0)
+		world.draw_line(cc - way * 8.0, cc + way * 15.0, ccol, 2.0)
+		world.draw_line(cc + way * 15.0, cc + way * 9.0 + way.orthogonal() * 5.0, ccol, 2.0)
+		world.draw_line(cc + way * 15.0, cc + way * 9.0 - way.orthogonal() * 5.0, ccol, 2.0)
 
 	if _night() > 0.0 and lrel.length() >= 16.0:
 		var lh: Texture2D = tex.lighthouse
@@ -4149,6 +4430,7 @@ func _selfcheck() -> void:
 	_close_modal()
 	assert(tex.has("gen:boiler.png"), "generated art did not load")
 	assert(tex.has("pirate_bald_player"), "second avatar did not load")
+	assert(tex.get("deadlamp") is Texture2D, "the Dead Lamp art did not load")
 	assert(uniso(iso(Vector2(3, -2))).is_equal_approx(Vector2(3, -2)))
 	for id in D.BUILD:
 		assert(D.BUILD[id].cat in D.CATS)
@@ -4212,6 +4494,18 @@ func _selfcheck() -> void:
 	assert(learned == ["smelting"] and health < hp and _ws_info("smelting").state == "have" and _ws_info("pipe").state != "locked")
 	learned = []
 	health = hp
+	# no compass, no bearings; it is made once, at the sorting bench
+	assert(not has_compass() and not _nav_line().contains("lengths") and _ws_info("compass").state != "ready")
+	var bench_c: Vector2i = tiles.keys()[0]
+	var bench_was: String = tiles[bench_c].s
+	tiles[bench_c].s = "bench"
+	res.plate = 1
+	res.glass = 1
+	_ws_go("Tackle", "compass", false)
+	modal.find_child("ws_act", true, false).pressed.emit()
+	assert(has_compass() and res.plate == 0 and res.glass == 0 and _ws_info("compass").state == "have" and _nav_line().contains("lengths"))
+	tiles[bench_c].s = bench_was
+	learned = []
 	_ws_go("Steam", "boiler", true)
 	assert(modal.find_child("node_boiler", true, false) != null and modal.find_child("ws_act", true, false) == null)
 	ws_tree = false
@@ -4342,6 +4636,163 @@ func _selfcheck() -> void:
 	res.wood = 0
 	taken.clear()   # the ticks above charged for the machines
 	tiles[Vector2i(0, 0)].s = ""
+	# the Dead Lamp: one island 60 to 90 lengths out; within 4 the raft moors, stops, and has rock beside its edge
+	assert(not isle.m and land.is_empty() and isle.w.length() >= 60.0 and isle.w.length() <= 90.0, "no Dead Lamp out there")
+	var tiles0 := tiles.duplicate(true)   # put back afterwards: the checks below lose and pay away tiles
+	tiles[Vector2i(0, 0)].s = "sail"
+	tiles[Vector2i(0, 1)].s = "rudder"
+	gnaw = null
+	isle.w = wpos + Vector2(4.5, 1.0)
+	_sea(0.1)
+	assert(not isle.m, "moored from more than 4 lengths")
+	isle.w = wpos + Vector2(3.0, 1.0)
+	helm = true
+	_sea(0.1)
+	assert(isle.m and land.size() == 36 and land.has(isle.lamp) and not helm, "did not moor within 4 lengths")
+	assert(land.keys().all(func(c): return not tiles.has(c)) and _isle_touches(), "the island overlaps or misses the raft")
+	var w0 := wpos
+	_steer(1.0, 1.0)
+	assert(drift == Vector2.ZERO and wpos == w0, "drifted while moored")
+	var dirs4 := [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]
+	var shore: Vector2i = land.keys().filter(func(c): return c != isle.lamp and dirs4.any(func(n): return tiles.has(c + n)))[0]
+	var edge: Vector2i = shore - dirs4.filter(func(n): return tiles.has(shore - n))[0]
+	assert(_walkable(shore) and not tiles.has(shore) and not _walkable(isle.lamp), "the rock is not walkable, or the lamp is")
+	# walk from the raft's edge onto the rock and back (the keys for each grid step: down+right is +x, and so on)
+	var step_keys := {Vector2i(1, 0): 10, Vector2i(-1, 0): 5, Vector2i(0, 1): 6, Vector2i(0, -1): 9}
+	pos = Vector2(edge)
+	for i in 3:
+		_walk(step_keys[shore - edge], 0.1)
+	assert(cell(pos) == shore, "could not walk ashore")
+	for i in 3:
+		_walk(step_keys[edge - shore], 0.1)
+	assert(cell(pos) == edge, "could not walk back aboard")
+	# nothing is built on the rock, and ashore nobody fishes, builds or works a station
+	res.plank = 5
+	res.rope = 5
+	build = "tile"
+	_place(shore)
+	assert(not tiles.has(shore), "a raft tile was laid on the island")
+	pos = Vector2(shore)
+	var open_c := Vector2i(-2, 0)   # open water beside the raft's (-1, 0), well away from the rock
+	_place(open_c)
+	assert(not tiles.has(open_c), "built from ashore")
+	build = ""
+	rod = 1
+	fish_state = 0
+	_cast(pos + Vector2(0.0, -3.0))
+	assert(fish_state == 0, "cast from ashore")
+	var keep_s: String = tiles[Vector2i(1, 1)].s
+	tiles[Vector2i(1, 1)].s = "bench"
+	station = null
+	_click(Vector2(1, 1))
+	assert(station == null, "a station opened from ashore")
+	tiles[Vector2i(1, 1)].s = keep_s
+	# casting off: taking the helm, and only with everyone aboard; a friend ashore holds the raft until they drop
+	players[7] = _fresh_player()
+	players[7].pos = Vector2(shore)
+	pos = Vector2(0, 0)   # beside the rudder at (0, 1)
+	_repel()
+	assert(isle.m and not helm and "ashore" in lines[-1], "cast off with a friend ashore")
+	net_role = "host"
+	_friend_gone(7)
+	net_role = ""
+	_repel()
+	assert(not isle.m and helm and land.is_empty() and isle.lock, "taking the helm did not cast off")
+	helm = false
+	# no mooring again until the raft has been more than 6 lengths away
+	_sea(0.1)
+	assert(not isle.m, "moored again at once")
+	isle.w = wpos + Vector2(5.5, 1.0)
+	_sea(0.1)
+	assert(isle.lock and not isle.m)
+	isle.w = wpos + Vector2(6.5, 0.0)
+	_sea(0.1)
+	assert(not isle.lock and not isle.m, "the re-moor lock did not lift beyond 6 lengths")
+	isle.w = wpos + Vector2(3.0, 1.0)
+	_sea(0.1)
+	assert(isle.m, "did not moor again after standing off")
+	# a friend at the rudder casts off as the host does: refused while the host is ashore
+	players[7] = _fresh_player()
+	players[7].pos = Vector2(0, 0)
+	pos = Vector2(shore)
+	_as(7, _repel)
+	assert(isle.m and not players[7].helm, "a friend cast off with the host ashore")
+	pos = Vector2(-1, 0)
+	_as(7, _repel)
+	assert(not isle.m and players[7].helm and not helm and pos == Vector2(-1, 0), "a friend taking the helm did not cast off")
+	players.erase(7)
+	isle.lock = false
+	_sea(0.1)
+	assert(isle.m)
+	# no sail and rudder: push off from the raft's edge by the rock, not from the middle
+	tiles[Vector2i(0, 0)].s = ""
+	pos = Vector2(-1, 0)
+	_repel()
+	assert(isle.m, "pushed off from away from the rock")
+	pos = Vector2(edge)
+	_repel()
+	assert(not isle.m and not helm and land.is_empty(), "could not push off from the edge by the rock")
+	# the raft under the island goes (gnawed, then paid away) with a player ashore: nobody is left on nothing
+	isle.lock = false
+	_sea(0.1)
+	assert(isle.m)
+	pos = Vector2(shore)
+	var m_out: int = tiles.keys().map(func(c): return c.x).max()
+	for c in tiles.keys():
+		if c.x == m_out:
+			_lose_tile(c)
+	assert(_isle_touches() and _walkable(cell(pos)), "stranded ashore after the tiles by the rock went")
+	pos = Vector2(land.keys().filter(func(c): return c != isle.lamp)[0])
+	_pay_timber()
+	assert(_isle_touches() and _walkable(cell(pos)), "stranded ashore after paying in timber")
+	# the run save keeps the island, moored, with the player ashore; a save from before islands loads with one
+	var dsave = JSON.parse_string(JSON.stringify(_run_to_dict()))
+	var n_land := land.size()
+	var ashore_at := cell(pos)
+	land.clear()
+	isle.m = false
+	_run_from_dict(dsave)
+	assert(isle.m and land.size() == n_land and cell(pos) == ashore_at and _walkable(ashore_at) and land.keys()[0] is Vector2i
+		and isle.lamp is Vector2i and land.has(isle.lamp), "the save lost the island")
+	dsave.erase("isle")
+	dsave.erase("land")
+	_run_from_dict(dsave)
+	assert(not isle.m and land.is_empty() and isle.w.distance_to(wpos) >= 60.0 and isle.w.distance_to(wpos) <= 90.0
+		and _walkable(cell(pos)), "an old save has no island, or stands the player on water")
+	# moored, the view frames the island: a starting raft fits whole (every rock cell and the lamp's top inside the
+	# open sea), a large one follows the player ashore; either way a click maps back to the cell under it
+	var shifted := false
+	for n in [2, 3, 9]:   # the starting raft, with the pile unlock, and a large one
+		tiles.clear()
+		for x in n:
+			for y in n:
+				_new_tile(Vector2i(x, y), "junk")
+		for d in [Vector2(3, 0.5), Vector2(-3, 0.5), Vector2(0.5, 3), Vector2(0.5, -3)]:
+			isle.m = false
+			isle.lock = false
+			view = Vector2.ZERO
+			isle.w = wpos + d
+			_sea(0.1)
+			pos = Vector2(land.keys().filter(func(c): return c != isle.lamp and not dirs4.any(func(q): return tiles.has(c + q)))[-1])
+			view = _view_target()
+			shifted = shifted or view != Vector2.ZERO
+			if n < 9:
+				assert(land.keys().all(func(c): return VIEW_SEA.has_point(iso(Vector2(c)))) and VIEW_SEA.has_point(iso(Vector2(isle.lamp)) - Vector2(0, 114))
+					and tiles.keys().all(func(c): return VIEW_SEA.has_point(iso(Vector2(c)))), "the island is not all in view, toward %s" % d)
+			else:
+				assert(VIEW_SEA.has_point(iso(pos)), "a large raft's view lost the player ashore, toward %s" % d)
+			assert(uniso(iso(Vector2(2.3, -1.7))).is_equal_approx(Vector2(2.3, -1.7)), "clicks map wrong while the view is shifted")
+	assert(shifted, "the view never moved for the island")
+	isle.m = false
+	land.clear()
+	assert(_view_target() == Vector2.ZERO, "the view stays shifted after casting off")
+	view = Vector2.ZERO
+	view_f = Vector2.ZERO
+	tiles = tiles0
+	pos = Vector2(0, 0)
+	debt = 0.0
+	tithes = 0
+	taken.clear()
 	# a saved run comes back the same after a trip through JSON
 	hold.append({"id": "eel", "age": 12.0})
 	add_debt(2.0, "Kelp Eel")
@@ -4484,6 +4935,28 @@ func _shot(path: String) -> void:
 			light = wpos + Vector2(-6.0, -1.0)
 		"settings":
 			_settings()
+		"isle", "isle_big":
+			# moored at the Dead Lamp, by day, with the player ashore: a starting 2 x 2 raft at the centre (the view
+			# shifts to frame raft, rock and lamp), or a 7 x 6 raft too big to frame (the view follows the player)
+			clock = 20.0
+			tiles.clear()
+			var big := screen == "isle_big"
+			for x in (7 if big else 2):
+				for y in (6 if big else 2):
+					_new_tile(Vector2i(x, y), "plank")
+			tiles[Vector2i(0, 0)].s = "sail"
+			tiles[Vector2i(0, 1)].s = "rudder"
+			debris.clear()
+			fish_state = 0
+			pops.clear()
+			learned = ["compass"]   # so the shot shows the pips
+			isle.w = wpos + Vector2(3.0, 0.6)
+			_sea(0.1)
+			pos = Vector2(isle.lamp) - Vector2(2, 0)   # ashore, two cells short of the lamp
+			view_f = _view_target()   # settled, as it is a second after mooring
+			view = view_f
+			draw_pos = Vector2.ZERO
+			dirty = true
 		"walk":
 			# eight poses of the walk cycle, saved as <path>_0 .. _7
 			shot_walk = true

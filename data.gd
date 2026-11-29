@@ -50,6 +50,9 @@ const BOOKS := {
 	"rendering": {"n": "Book: Rendering", "cost": {"ink": 1, "fat": 1, "plank": 1}, "health": 15, "d": "How bone and fat are boiled down at the vat. Making it costs health."},
 }
 
+# Made once at the sorting bench and kept for the run. Without it there are no bearings.
+const COMPASS := {"n": "Compass", "cost": {"plate": 1, "glass": 1}, "d": "A needle under glass, made at the sorting bench. Shows the compass and gives directions."}
+
 # Resources have no icons: each is a colour swatch carrying a two-letter code.
 const CODE := {"wood": "Wd", "weed": "We", "scrap": "Sc", "glass": "Gl", "bone": "Bo", "ink": "In", "gland": "Gd", "chitin": "Ch",
 	"fat": "Ft", "plank": "Pl", "rope": "Rp", "plate": "Pt", "pipe": "Pi", "wire": "Wi", "oil": "Oi", "glue": "Gu", "ration": "Ra"}

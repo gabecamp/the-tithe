@@ -168,8 +168,8 @@ func check_invariants() -> void:
 			issue("negative-" + k, "resource %s is %d" % [k, g.res[k]])
 	if g.water < 0:
 		issue("negative-water", "water %d" % g.water)
-	if g.alive and g.modal == null and not g.tiles.has(g.cell(g.pos)):
-		issue("off-raft", "player at %s is not on a tile" % [g.pos])
+	if g.alive and g.modal == null and not g._walkable(g.cell(g.pos)):
+		issue("off-raft", "player at %s is not on a tile or the island" % [g.pos])
 	if g.alive and g.weight > g.buoy:
 		issue("overloaded", "load %d over float %d" % [g.weight, g.buoy])
 	for c in g.tiles:

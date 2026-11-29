@@ -45,7 +45,7 @@ const STEP_WAIT := 5000      # ms a step of the client's turn may take before it
 const A_ORDER := ["_title", "version_mismatch_shown", "joined_after_mismatch", "welcome_kept", "_rigged", "drink", "eat",
 	"offer", "chum", "bait_cycle", "render", "book", "station_opens", "station_make", "_ws_open", "_ws_tackle", "_ws_rod1",
 	"ws_rod", "_ws_gland", "ws_gland", "_ws_close", "cast_aim", "strike_as_seen", "hook_click", "helm_take", "_helm_hold",
-	"helm_steer", "helm_release", "helm_refused", "tithe_told", "tithe_paid_seen", "crash_rejoin"]
+	"helm_steer", "helm_release", "helm_refused", "tithe_told", "tithe_paid_seen", "crash_rejoin", "isle_walk"]
 const BENCH := Vector2i(1, 0)
 const AIM := Vector2(3.0, 3.6)   # open water below the rudder tile, where the friend stands
 
@@ -592,6 +592,9 @@ func _acts_pair(real: Array) -> bool:
 		["helm_host_takes_and_leaves", ah.get("host_took", false) and ah.get("host_left", false)],
 		["tithe_with_friend_world_runs", ah.get("collector_up", false) and ah.get("collector_runs", false)],
 		["tithe_with_friend_paid", ah.get("collector_paid", false)],
+		["isle_host_moored", ah.get("h_moor", false)],
+		["isle_same_land_both", ah.has("isle_land") and JSON.stringify(ah.isle_land) == JSON.stringify(ac.get("isle_land"))],
+		["isle_friend_ashore_on_host", ah.get("isle_host", false)],
 		["real_save_untouched_acts", _real_hashes() == real],
 	]
 	return not _failed(checks)
@@ -818,14 +821,14 @@ func _ptclient_frame(t: int) -> void:
 # for the host's word (a snapshot) that it worked. The host rigs the run, takes its own turns at the helm and the tithe.
 
 const H_ORDER := ["h_friend_helm", "host_refused", "h_friend_left_helm", "host_took", "h_hold", "host_left", "h_pause",
-	"collector_up", "collector_runs", "collector_paid", "h_report"]
+	"collector_up", "collector_runs", "collector_paid", "h_moor", "h_report", "isle_host"]
 
 
 func _run_steps(t: int, order: Array, file: String) -> void:
 	if si >= 0 and si < order.size():
 		var n: String = order[si]
 		var ok := _until(n)
-		if not ok and t < step_t + (60000 if n.begins_with("h_") else 20000 if n in ["crash_rejoin", "strike_as_seen"] else STEP_WAIT):
+		if not ok and t < step_t + (60000 if n.begins_with("h_") else 20000 if n in ["crash_rejoin", "strike_as_seen", "isle_walk"] else STEP_WAIT):
 			return
 		cap[n] = ok and _value(n)
 	si += 1
@@ -936,6 +939,9 @@ func _do(n: String) -> void:
 			var pay := _btn_prefix("Pay in catch")
 			if pay:
 				pay.pressed.emit()
+		"h_moor":   # the Dead Lamp just off the raft's right side: the host's next tick moors, while the friend rejoins
+			g.isle.lock = false
+			g.isle.w = g.wpos + Vector2(3.0, 0.6)
 
 
 func _until(n: String) -> bool:
@@ -997,6 +1003,20 @@ func _until(n: String) -> bool:
 				g.net_join(res.code)
 			cap.rejoin_ms = _since()
 			return g.joined
+		"isle_walk":   # joined while moored: the island is here too; walk from the raft onto its rock
+			if not g.isle.m or g.land.is_empty():
+				return false
+			var here: Vector2i = g.cell(g.pos)
+			if g.land.has(here) and here != g.isle.lamp:
+				for k in ["up", "down", "left", "right"]:
+					_hold(g.K(k), false)
+				return true
+			var to := Vector2.INF
+			for c in g.land:
+				if c != g.isle.lamp and Vector2(c).distance_to(g.pos) < to.distance_to(g.pos):
+					to = Vector2(c)
+			_walk_toward(to)
+			return false
 		# host
 		"h_friend_helm": return g.players.has(fid) and g.players[fid].helm
 		"host_refused", "collector_up": return true
@@ -1007,8 +1027,34 @@ func _until(n: String) -> bool:
 		"h_pause": return _since() > 500
 		"collector_runs": return _since() > 1000
 		"collector_paid": return g.debt < 1.0 and g.tithes == 1 and g.modal == null
+		"h_moor": return g.isle.m and not g.land.is_empty()
 		"h_report": return _read(ACLIENT_FILE).get("done", false)
 	return true
+
+
+func _walk_toward(to: Vector2) -> void:
+	# hold the walk keys whose step points most nearly at a grid point (up -1,-1; down 1,1; left -0.5,0.5; right 0.5,-0.5)
+	var d: Vector2 = (to - g.pos).normalized()
+	var best := 0
+	var bd := -INF
+	for m in [1, 2, 4, 8, 5, 9, 6, 10]:
+		var v := Vector2.ZERO
+		if m & 1: v += Vector2(-1, -1)
+		if m & 2: v += Vector2(1, 1)
+		if m & 4: v += Vector2(-0.5, 0.5)
+		if m & 8: v += Vector2(0.5, -0.5)
+		if v.normalized().dot(d) > bd:
+			bd = v.normalized().dot(d)
+			best = m
+	for i in 4:
+		_hold(g.K(["up", "down", "left", "right"][i]), best & (1 << i) != 0)
+
+
+func _land_ids() -> Array:
+	# the island's cells as text, sorted, with the lamp's: what both machines must agree on
+	var a: Array = g.land.keys().map(func(c): return "%d,%d" % [c.x, c.y])
+	a.sort()
+	return a + ["lamp %d,%d" % [g.isle.lamp.x, g.isle.lamp.y]]
 
 
 func _value(n: String) -> bool:
@@ -1023,6 +1069,12 @@ func _value(n: String) -> bool:
 		"host_refused": return not g.helm and _line("Your friend has the helm.")
 		"collector_up": return g.modal != null and _btn_prefix("Pay in catch") != null
 		"collector_runs": return g.ticks > v0 and g.modal != null
+		"isle_walk":
+			cap.isle_land = _land_ids()
+			return true
+		"isle_host":   # the friend the client walked ashore, as the host simulates them, and the host's island
+			cap.isle_land = _land_ids()
+			return g.players.values().any(func(p): return g.land.has(g.cell(p.pos)) and g.cell(p.pos) != g.isle.lamp)
 	return true
 
 
