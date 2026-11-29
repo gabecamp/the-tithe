@@ -130,7 +130,8 @@ var wreck_t := 60.0
 var fogs := []              # [{"w": Vector2, "r": float}]
 var fog_t := 100.0
 var in_fog := false
-var isle := {"w": Vector2.ZERO, "m": false, "lock": false, "lamp": Vector2i.ZERO}   # the Dead Lamp: where it is, moored, re-moor lock, its cell
+var isle := {"w": Vector2.ZERO, "m": false, "lock": false, "lamp": Vector2i.ZERO, "read": 0}   # the Dead Lamp: where it is, moored, re-moor lock, its cell, lines found
+var isle_wait := 0.0       # seconds before the next island line may show: the log shows one at a time
 var land := {}              # Vector2i -> shade: island ground while moored. Never in tiles, so nothing is built or gnawed there
 # the island is the Island B painting (art/gen/isle_b.png), which only faces one way: its dock runs down-left to the raft.
 # Cells are relative to the dock's first one: the dock (0, 0) to (0, -9), then the rock either side of it.
@@ -1101,7 +1102,7 @@ func can_steer() -> bool:
 func _new_isle(from: Vector2) -> Dictionary:
 	# one island, 60 to 90 lengths out in any direction; it never moves or goes
 	return {"w": from + Vector2.from_angle(randf_range(-PI, PI)) * randf_range(60.0, 90.0), "m": false, "lock": false,
-		"lamp": Vector2i.ZERO}
+		"lamp": Vector2i.ZERO, "read": 0}
 
 
 func _walkable(c: Vector2i) -> bool:
@@ -1159,6 +1160,20 @@ func _moor() -> void:
 	else:
 		say("The raft grinds against rock and holds: the Dead Lamp. Walk ashore. {repel} at the edge by the dock pushes off.")
 	sfx("discover", 0.5)
+
+
+func _read_isle(dt: float) -> void:
+	# the next of the island's lines, once a run, when whoever is furthest along gets near enough the lamp
+	isle_wait -= dt
+	if isle_wait > 0.0 or not isle.m or isle.read >= D.ISLE_LINES.size():
+		return
+	for id in [1] + players.keys():
+		var c := cell(pos if id == cur else (host_stash if id == 1 else players[id]).pos)
+		if land.has(c) and Vector2(c).distance_to(isle.lamp) <= D.ISLE_LINES[isle.read][0]:
+			_say_all(D.ISLE_LINES[isle.read][1].replace("{n}", str(tiles.size())))
+			isle.read += 1
+			isle_wait = 4.0
+			return
 
 
 func _all_aboard() -> bool:
@@ -1321,6 +1336,7 @@ func _sea(dt: float) -> void:
 		isle.lock = false
 	if not isle.m and not isle.lock and di < 4.0:
 		_moor()
+	_read_isle(dt)
 	if at_lamp and tithes > 0:
 		_end("You tie up at the lighthouse. The door is open. In the lamp room there is a ledger and a pen, and your name on the last line with the sum left blank. You write: paid. Nothing stops you.", 15)
 
@@ -2479,7 +2495,7 @@ func _run_to_dict() -> Dictionary:
 	var ld := {}
 	for c in land:
 		ld["%d,%d" % [c.x, c.y]] = land[c]
-	return {"isle": {"w": [isle.w.x, isle.w.y], "m": isle.m, "lock": isle.lock, "lamp": [isle.lamp.x, isle.lamp.y]}, "land": ld,
+	return {"isle": {"w": [isle.w.x, isle.w.y], "m": isle.m, "lock": isle.lock, "lamp": [isle.lamp.x, isle.lamp.y], "read": isle.read}, "land": ld,
 		"tiles": t, "pos": [pos.x, pos.y], "res": res, "hold": hold, "baits": baits, "bait": bait,
 		"hunger": hunger, "thirst": thirst, "sanity": sanity, "health": health, "debt": debt, "water": water,
 		"rod": rod, "clock": clock, "run_t": run_t, "day": day, "gnaw_t": gnaw_t, "new_entries": new_entries,
@@ -2531,7 +2547,7 @@ func _run_from_dict(d: Dictionary) -> void:
 	land.clear()
 	if d.get("isle") is Dictionary:
 		var i: Dictionary = d.isle
-		isle = {"w": Vector2(i.w[0], i.w[1]), "m": bool(i.m), "lock": bool(i.lock), "lamp": Vector2i(int(i.lamp[0]), int(i.lamp[1]))}
+		isle = {"w": Vector2(i.w[0], i.w[1]), "m": bool(i.m), "lock": bool(i.lock), "lamp": Vector2i(int(i.lamp[0]), int(i.lamp[1])), "read": int(i.get("read", 0))}
 		for k in d.get("land", {}):
 			var xy: PackedStringArray = k.split(",")
 			land[Vector2i(int(xy[0]), int(xy[1]))] = int(d.land[k])
@@ -3158,7 +3174,7 @@ func _rebuild() -> void:
 	for id in D.RECIPES:
 		_recipe_row(mk, id, false)
 	_text(mk, "Plank and rope are made in the tray, bottom left. The rest are made at their station: click it on the raft. {workshop} opens the Workshop, where everything you can build is.".format(keymap()), false, 36, "66788a")
-	_text(mk, "{walk} walk. No rod: {act} grabs salvage within reach. With a rod: click salvage to hook it, aim and press {act} to cast, {strike} to strike. {repel} drives off what is under the raft. With a sail and a rudder, {repel} by the rudder takes the helm: {left} steers to port, {right} to starboard, and you can do nothing else until {repel} lets go. A compass (Workshop, Tackle; made at the sorting bench) gives bearings. On the compass: bright pip the lighthouse, pale pip a wreck, dark pip fog, green pip the Dead Lamp. Come within reach of the Dead Lamp and the raft ties up: walk ashore, and take the helm to cast off (with no sail and rudder, {repel} at the edge by the rock). ESC for the menu.".format(keymap()))
+	_text(mk, "{walk} walk. No rod: {act} grabs salvage within reach. With a rod: click salvage to hook it, aim and press {act} to cast, {strike} to strike. {repel} drives off what is under the raft. With a sail and a rudder, {repel} by the rudder takes the helm: {left} steers to port, {right} to starboard, and you can do nothing else until {repel} lets go. A compass (Workshop, Tackle; made at the sorting bench) gives bearings. On the compass: bright pip the lighthouse, pale pip a wreck, dark pip fog, green pip the Dead Lamp. Come within reach of the Dead Lamp and the raft ties up: walk ashore, and take the helm to cast off (with no sail and rudder, {repel} at the edge by the dock). ESC for the menu.".format(keymap()))
 
 	# the tray: what is made by hand, and what you are placing
 	_clear(tray)
@@ -4701,6 +4717,22 @@ func _selfcheck() -> void:
 	_click(Vector2(1, 1))
 	assert(station == null, "a station opened from ashore")
 	tiles[Vector2i(1, 1)].s = keep_s
+	# the island's lines: nothing from the raft, then one at a time up the dock, each once
+	pos = Vector2(0, 0)
+	_read_isle(10.0)
+	assert(isle.read == 0, "an island line was read from the raft")
+	for d in 9:
+		pos = Vector2(isle.lamp - ISLE_END + Vector2i(0, -d))
+		_read_isle(10.0)
+		var got: int = isle.read
+		_read_isle(1.0)
+		assert(isle.read == got, "two island lines inside the gap")
+	_read_isle(10.0)
+	assert(isle.read == D.ISLE_LINES.size() and "counts to %d," % tiles.size() in lines[-1], "walking the dock did not find every line")
+	var said := lines.size()
+	_read_isle(10.0)
+	assert(lines.size() == said, "an island line was said twice")
+	pos = Vector2(shore)
 	# casting off: taking the helm, and only with everyone aboard; a friend ashore holds the raft until they drop
 	players[7] = _fresh_player()
 	players[7].pos = Vector2(shore)

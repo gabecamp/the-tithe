@@ -138,6 +138,15 @@ const NOTES := [
 	"Bottle: a page of tally marks. The last row is in a different hand.",
 ]
 
+# The Dead Lamp was your raft. Found things only, never said outright. [how near the lamp, in cells; line]
+const ISLE_LINES := [
+	[8.0, "Tally marks are cut into the first post. The fifth stroke leans left, the way yours does."],
+	[6.0, "The boats here are tied off with your knot."],
+	[4.0, "The dock is old raft planks, patched in the order you would patch them."],
+	[2.0, "A page under a stone, in your hand: 'Paid in full. The raft stopped. I keep the lamp for the next one.'"],
+	[1.5, "The great lamp is cold. A tally in its base counts to {n}, one for each plank of your raft. Then it goes on."],
+]
+
 const RADIO := [
 	"Radio: static, then a man counting planks. He reaches your number and stops.",
 	"Radio: '...anyone on the current, do not answer the lighthouse...'",

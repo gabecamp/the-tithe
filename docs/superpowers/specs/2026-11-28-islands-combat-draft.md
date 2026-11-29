@@ -9,6 +9,10 @@ The ending is too short to reach and nothing on the sea is dangerous up close. I
 - More risk on islands: enemies and melee weapons.
 - Compass gate (2026-11-29): no compass and no bearings until one is made at the sorting bench (1 tin plate, 1 glass); kept for the run; the helm does not need it.
 
+## Lore (2026-11-29)
+- The Dead Lamp is you: a raft that paid up, stopped, and became the island. Never said outright; the player only finds things.
+- Five lines in `data.gd` `ISLE_LINES`, found walking up to the lamp, once a run. Later keepers and the Wader should fit this.
+
 ## Today, from the code
 - Walking is limited to raft tiles, so an island can be a second set of walkable tiles touching the raft.
 - Health, food, water and sanity are one shared set for both players.
