@@ -132,6 +132,15 @@ var fog_t := 100.0
 var in_fog := false
 var isle := {"w": Vector2.ZERO, "m": false, "lock": false, "lamp": Vector2i.ZERO}   # the Dead Lamp: where it is, moored, re-moor lock, its cell
 var land := {}              # Vector2i -> shade: island ground while moored. Never in tiles, so nothing is built or gnawed there
+# the island is the Island B painting (art/gen/isle_b.png), which only faces one way: its dock runs down-left to the raft.
+# Cells are relative to the dock's first one: the dock (0, 0) to (0, -9), then two patches of rock beside it.
+const ISLE_CELLS := [Vector2i(0, 0), Vector2i(0, -1), Vector2i(0, -2), Vector2i(0, -3), Vector2i(0, -4), Vector2i(0, -5),
+	Vector2i(0, -6), Vector2i(0, -7), Vector2i(0, -8), Vector2i(0, -9), Vector2i(-1, -4), Vector2i(-1, -5), Vector2i(1, -8), Vector2i(1, -9)]
+const ISLE_END := Vector2i(0, -9)   # the Dead Lamp stands at the far end of the dock
+const ISLE_AT := Vector2(45, 360)   # the painting's pixel under the first dock cell
+# the lamp post and mooring posts on the near side of the dock, drawn again over anyone ashore
+const ISLE_FRONT := [Rect2(255, 231, 20, 24), Rect2(261, 255, 10, 57), Rect2(333, 198, 11, 49), Rect2(355, 197, 11, 41),
+	Rect2(203, 283, 11, 44), Rect2(92, 342, 13, 29)]
 var view := Vector2.ZERO    # this machine's view shift in whole low-res pixels (iso and uniso both use it): moored, it frames the island
 var view_f := Vector2.ZERO  # the same, eased and unrounded
 var tithes := 0            # how many times the tithe has been paid this run
@@ -1107,41 +1116,33 @@ func _isle_touches() -> bool:
 
 
 func _lay_isle() -> void:
-	# 6 x 6 of rock beyond the raft's side that faces the island, against the tile that reaches furthest that way.
-	# Every tile is behind that edge, so the rock never overlaps the raft, and one cell of it shares the tile's edge.
+	# the dock's first cell goes against the raft's topmost row (nearest its middle), so the whole painting lies
+	# beyond that row and never under the raft. The painting faces one way, so the approach does not matter.
 	land.clear()
 	if tiles.is_empty():
 		return
-	var dir: Vector2 = isle.w - wpos
-	var s := Vector2i(1 if dir.x >= 0.0 else -1, 0) if absf(dir.x) >= absf(dir.y) else Vector2i(0, 1 if dir.y >= 0.0 else -1)
-	var b := Vector2i(-s.y, s.x)
-	var e: Vector2i = tiles.keys()[0]
-	var best := -INF
+	var top: int = tiles.keys().map(func(c): return c.y).min()
+	var cols: Array = tiles.keys().map(func(c): return c.x)
+	cols.sort()
+	var mid: int = cols[cols.size() / 2]
+	var e := Vector2i(1 << 20, top)
 	for c in tiles:
-		var k: float = Vector2(c).dot(Vector2(s)) * 1000.0 + Vector2(c).dot(dir.normalized())
-		if k > best:
-			best = k
+		if c.y == top and absi(c.x - mid) < absi(e.x - mid):
 			e = c
-	# sideways, the six columns may sit anywhere that still covers the edge tile: take the place whose raft-and-rock
-	# outline is narrowest on screen (then shortest), so a starting raft and its island fit in the view together
-	var sc := func(c: Vector2i) -> Vector2: return Vector2(c.x - c.y, c.x + c.y)
-	var raft := Rect2(sc.call(e), Vector2.ZERO)
-	for c in tiles:
-		raft = raft.expand(sc.call(c))
-	var lo := -2
-	var score := INF
-	for j0 in range(-5, 1):
-		var r := raft
-		for k in [[1, j0], [6, j0], [1, j0 + 5], [6, j0 + 5]]:
-			r = r.expand(sc.call(e + s * k[0] + b * k[1]))
-		if r.size.x * 1000.0 + r.size.y < score:
-			score = r.size.x * 1000.0 + r.size.y
-			lo = j0
-	for i in range(1, 7):
-		for j in range(lo, lo + 6):
-			var c: Vector2i = e + s * i + b * j
-			land[c] = chash(c) % 3
-	isle.lamp = e + s * 6 + b * (lo + 2)   # the far side, at its middle
+	var c0 := e + Vector2i(0, -1)
+	for o in ISLE_CELLS:
+		land[c0 + o] = 0
+	isle.lamp = c0 + ISLE_END
+
+
+func _isle_rect() -> Rect2:
+	# where the painting is drawn
+	return Rect2((iso(Vector2(isle.lamp - ISLE_END)) - ISLE_AT).round(), tex.isle_b.get_size())
+
+
+func _on_isle(c: Vector2i) -> bool:
+	# walkable or not (boats, pools), this cell is taken by the island: nothing is built or fished there
+	return land.has(c) or (isle.m and not land.is_empty() and c.y <= (isle.lamp - ISLE_END).y and _isle_rect().has_point(iso(Vector2(c))))
 
 
 func _moor() -> void:
@@ -1154,7 +1155,7 @@ func _moor() -> void:
 	if can_steer():
 		say("The raft grinds against rock and holds: the Dead Lamp. Walk ashore. Take the helm to cast off.")
 	else:
-		say("The raft grinds against rock and holds: the Dead Lamp. Walk ashore. {repel} at the edge by the rock pushes off.")
+		say("The raft grinds against rock and holds: the Dead Lamp. Walk ashore. {repel} at the edge by the dock pushes off.")
 	sfx("discover", 0.5)
 
 
@@ -1221,8 +1222,8 @@ func _view_target() -> Vector2:
 	for c in tiles.keys() + land.keys():
 		var o := iso(Vector2(c)) - view
 		box = box.expand(o + Vector2(-48, -24)).expand(o + Vector2(48, 39))   # the cell's top and its side face
-	var lo := iso(Vector2(isle.lamp)) - view
-	box = box.expand(lo + Vector2(-40, -116)).expand(lo + Vector2(40, 0))   # the lamp's sprite stands 114 px over its cell
+	var pic := _isle_rect()
+	box = box.merge(Rect2(pic.position - view, pic.size))
 	var me := iso(pos) - view
 	var t := Vector2.ZERO
 	for a in 2:
@@ -1636,7 +1637,7 @@ func _place(c: Vector2i) -> void:
 	var cost: Dictionary = b.cost
 	if _ashore():
 		return
-	if land.has(c):
+	if _on_isle(c):
 		say("Nothing is built on the island.")
 		sfx("ui_deny")
 		return
@@ -1698,7 +1699,7 @@ func _cast(aim = null) -> void:
 		return
 	var dir: Vector2 = (aim if aim != null else uniso(get_viewport().get_mouse_position() / SCALE)) - pos
 	bob = pos + dir.limit_length(3.0)
-	if dir.length() < 0.5 or tiles.has(cell(bob)) or land.has(cell(bob)):
+	if dir.length() < 0.5 or tiles.has(cell(bob)) or _on_isle(cell(bob)):
 		if dir.length() > 3.0:
 			say("Your line only reaches three tiles. Walk to the edge of the raft to fish.")
 		else:
@@ -2534,6 +2535,8 @@ func _run_from_dict(d: Dictionary) -> void:
 			land[Vector2i(int(xy[0]), int(xy[1]))] = int(d.land[k])
 	else:
 		isle = _new_isle(wpos)   # a save from before the islands: one is out there now
+	if isle.m and land.size() != ISLE_CELLS.size():
+		_lay_isle()   # a save from the square-rock island
 	_to_ground()
 	wreck = null
 	fogs.clear()
@@ -4134,20 +4137,6 @@ func _web(seed_v: int) -> ImageTexture:
 	return ImageTexture.create_from_image(img)
 
 
-func _rock(c: Vector2i) -> void:
-	# island ground, a flat placeholder: slate on a dark cliff face, nothing like the planks
-	var o := iso(Vector2(c))
-	world.draw_colored_polygon(PackedVector2Array([o + Vector2(-48, 0), o + Vector2(0, 24), o + Vector2(0, 39), o + Vector2(-48, 15)]), Color("3a2a3a"))
-	world.draw_colored_polygon(PackedVector2Array([o + Vector2(0, 24), o + Vector2(48, 0), o + Vector2(48, 15), o + Vector2(0, 39)]), Color("1a1530"))
-	var top := PackedVector2Array([o + Vector2(0, -24), o + Vector2(48, 0), o + Vector2(0, 24), o + Vector2(-48, 0), o + Vector2(0, -24)])
-	world.draw_colored_polygon(top, Color("3a4654"))
-	var h := chash(c)
-	for k in 3 + int(land[c]):
-		var sp := o + Vector2(float(h / (7 + k * 13) % 50) - 25.0, float(h / (11 + k * 17) % 20) - 10.0)
-		world.draw_rect(Rect2(sp.round(), Vector2(3, 1)), Color("66788a"))
-	world.draw_polyline(top, Color("0a0f14"), 1.0)
-
-
 func _draw_lamp(c: Vector2i) -> void:
 	# the Dead Lamp, darkened; without its art, a plain dark post
 	var o := iso(Vector2(c)).round()
@@ -4203,11 +4192,12 @@ func _draw_world() -> void:
 		var at2 := (iso(gb) - Vector2(bs2.x / 2.0, bs2.y * 0.55 - rise2 * 10.0)).round()
 		world.draw_texture_rect(bt, Rect2(at2, bs2), false, Color(0.7, 0.85, 0.9, 0.9))
 	# deck first (it is flat, so nothing on it can be hidden by a later tile), then what stands on it
-	var keys := tiles.keys() + land.keys()   # the island's rock is walked on too, so it joins the same depth order
+	if not land.is_empty():
+		world.draw_texture(tex.isle_b, _isle_rect().position)
+	var keys := tiles.keys() + land.keys()   # the island is walked on too, so its cells join the same depth order
 	keys.sort_custom(func(a, b): return a.x + a.y < b.x + b.y)
 	for c in keys:
 		if land.has(c):
-			_rock(c)
 			continue
 		var t = tiles[c]
 		var mod := Color.WHITE.darkened((max_hp(c) - t.hp) * (0.7 / max_hp(c)))
@@ -4254,6 +4244,11 @@ func _draw_world() -> void:
 				_draw_player(o.dp, tex[okey], o.facing, o.walk_phase, o.walk_amp)
 				other_tex = okey
 				other_draws += 1
+
+	if ([pos] + players.values().map(func(p): return p.pos)).any(func(p): return land.has(cell(p))):
+		var at := _isle_rect().position
+		for r in ISLE_FRONT:
+			world.draw_texture_rect_region(tex.isle_b, Rect2(at + r.position, r.size), r)
 
 	# wires sag between everything electrical
 	var er := _runs("pow")
@@ -4431,6 +4426,7 @@ func _selfcheck() -> void:
 	assert(tex.has("gen:boiler.png"), "generated art did not load")
 	assert(tex.has("pirate_bald_player"), "second avatar did not load")
 	assert(tex.get("deadlamp") is Texture2D, "the Dead Lamp art did not load")
+	assert(tex.get("isle_b") is Texture2D, "the island painting did not load")
 	assert(uniso(iso(Vector2(3, -2))).is_equal_approx(Vector2(3, -2)))
 	for id in D.BUILD:
 		assert(D.BUILD[id].cat in D.CATS)
@@ -4648,8 +4644,17 @@ func _selfcheck() -> void:
 	isle.w = wpos + Vector2(3.0, 1.0)
 	helm = true
 	_sea(0.1)
-	assert(isle.m and land.size() == 36 and land.has(isle.lamp) and not helm, "did not moor within 4 lengths")
+	assert(isle.m and land.size() == ISLE_CELLS.size() and land.has(isle.lamp) and not helm, "did not moor within 4 lengths")
 	assert(land.keys().all(func(c): return not tiles.has(c)) and _isle_touches(), "the island overlaps or misses the raft")
+	var beside: Vector2i = isle.lamp - ISLE_END + Vector2i(-1, -2)   # painted, but not walkable
+	assert(not _walkable(beside) and _on_isle(beside) and not _on_isle(Vector2i(0, 0)), "the boats and pools are open water")
+	var reach := {isle.lamp - ISLE_END: true}
+	for i in ISLE_CELLS.size():
+		for c in reach.keys():
+			for n in [Vector2i.LEFT, Vector2i.RIGHT, Vector2i.UP, Vector2i.DOWN]:
+				if land.has(c + n):
+					reach[c + n] = true
+	assert(reach.size() == land.size(), "part of the island cannot be walked to")
 	var w0 := wpos
 	_steer(1.0, 1.0)
 	assert(drift == Vector2.ZERO and wpos == w0, "drifted while moored")
@@ -4724,9 +4729,9 @@ func _selfcheck() -> void:
 	isle.lock = false
 	_sea(0.1)
 	assert(isle.m)
-	# no sail and rudder: push off from the raft's edge by the rock, not from the middle
+	# no sail and rudder: push off from the raft's edge by the dock, not from further along the raft
 	tiles[Vector2i(0, 0)].s = ""
-	pos = Vector2(-1, 0)
+	pos = Vector2(tiles.keys().filter(func(c): return land.keys().all(func(l): return Vector2(l).distance_to(Vector2(c)) >= 1.5))[0])
 	_repel()
 	assert(isle.m, "pushed off from away from the rock")
 	pos = Vector2(edge)
@@ -4776,11 +4781,8 @@ func _selfcheck() -> void:
 			pos = Vector2(land.keys().filter(func(c): return c != isle.lamp and not dirs4.any(func(q): return tiles.has(c + q)))[-1])
 			view = _view_target()
 			shifted = shifted or view != Vector2.ZERO
-			if n < 9:
-				assert(land.keys().all(func(c): return VIEW_SEA.has_point(iso(Vector2(c)))) and VIEW_SEA.has_point(iso(Vector2(isle.lamp)) - Vector2(0, 114))
-					and tiles.keys().all(func(c): return VIEW_SEA.has_point(iso(Vector2(c)))), "the island is not all in view, toward %s" % d)
-			else:
-				assert(VIEW_SEA.has_point(iso(pos)), "a large raft's view lost the player ashore, toward %s" % d)
+			# the painting and a raft do not fit together, so the view follows the player
+			assert(VIEW_SEA.has_point(iso(pos)), "the view lost the player ashore, raft %d toward %s" % [n, d])
 			assert(uniso(iso(Vector2(2.3, -1.7))).is_equal_approx(Vector2(2.3, -1.7)), "clicks map wrong while the view is shifted")
 	assert(shifted, "the view never moved for the island")
 	isle.m = false
@@ -4952,7 +4954,7 @@ func _shot(path: String) -> void:
 			learned = ["compass"]   # so the shot shows the pips
 			isle.w = wpos + Vector2(3.0, 0.6)
 			_sea(0.1)
-			pos = Vector2(isle.lamp) - Vector2(2, 0)   # ashore, two cells short of the lamp
+			pos = Vector2(isle.lamp - ISLE_END + Vector2i(0, -4))   # ashore, halfway along the dock
 			view_f = _view_target()   # settled, as it is a second after mooring
 			view = view_f
 			draw_pos = Vector2.ZERO
