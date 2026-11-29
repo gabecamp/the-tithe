@@ -82,7 +82,7 @@ Notes: walkable ground is built as tiles in the style of Island B, not the singl
 
 ## Build order (after approval)
 1. Land and leave: island tiles, mooring, walking.
-   - 2026-11-29: the island is the Island B painting itself, not ground tiles. Walkable: a 10-cell dock and two small rock patches (14 cells). It always lies up-right of the raft. Step 2 combat has to work in that narrow space.
+   - 2026-11-29: the island is the Island B painting itself, not ground tiles. Walkable: a 10-cell dock plus rock either side (25 cells, widened the same day). It always lies up-right of the raft. The dock is one cell wide, so step 2 combat has to work around that.
 2. Gaff and Wader alone.
 3. Lens pieces and the lighthouse door.
 4. Remaining enemies and weapons, one at a time.

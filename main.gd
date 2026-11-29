@@ -133,14 +133,16 @@ var in_fog := false
 var isle := {"w": Vector2.ZERO, "m": false, "lock": false, "lamp": Vector2i.ZERO}   # the Dead Lamp: where it is, moored, re-moor lock, its cell
 var land := {}              # Vector2i -> shade: island ground while moored. Never in tiles, so nothing is built or gnawed there
 # the island is the Island B painting (art/gen/isle_b.png), which only faces one way: its dock runs down-left to the raft.
-# Cells are relative to the dock's first one: the dock (0, 0) to (0, -9), then two patches of rock beside it.
+# Cells are relative to the dock's first one: the dock (0, 0) to (0, -9), then the rock either side of it.
 const ISLE_CELLS := [Vector2i(0, 0), Vector2i(0, -1), Vector2i(0, -2), Vector2i(0, -3), Vector2i(0, -4), Vector2i(0, -5),
-	Vector2i(0, -6), Vector2i(0, -7), Vector2i(0, -8), Vector2i(0, -9), Vector2i(-1, -4), Vector2i(-1, -5), Vector2i(1, -8), Vector2i(1, -9)]
+	Vector2i(0, -6), Vector2i(0, -7), Vector2i(0, -8), Vector2i(0, -9), Vector2i(-1, -4), Vector2i(-1, -5), Vector2i(1, -8), Vector2i(1, -9),
+	Vector2i(1, -3), Vector2i(2, -3), Vector2i(3, -3), Vector2i(1, -5), Vector2i(1, -6),   # lower rocks
+	Vector2i(-2, -4), Vector2i(-2, -5), Vector2i(2, -8), Vector2i(2, -9), Vector2i(3, -7), Vector2i(3, -8)]   # side and far rocks
 const ISLE_END := Vector2i(0, -9)   # the Dead Lamp stands at the far end of the dock
 const ISLE_AT := Vector2(45, 360)   # the painting's pixel under the first dock cell
-# the lamp post and mooring posts on the near side of the dock, drawn again over anyone ashore
-const ISLE_FRONT := [Rect2(255, 231, 20, 24), Rect2(261, 255, 10, 57), Rect2(333, 198, 11, 49), Rect2(355, 197, 11, 41),
-	Rect2(203, 283, 11, 44), Rect2(92, 342, 13, 29)]
+# the lamp post and mooring posts on the near side of the dock, drawn again over anyone standing behind their foot
+const ISLE_FRONT := [[Rect2(255, 231, 20, 24), 312.0], [Rect2(261, 255, 10, 57), 312.0], [Rect2(333, 198, 11, 49), 247.0],
+	[Rect2(355, 197, 11, 41), 238.0], [Rect2(203, 283, 11, 44), 327.0], [Rect2(92, 342, 13, 29), 371.0]]   # [piece, its foot's y]
 var view := Vector2.ZERO    # this machine's view shift in whole low-res pixels (iso and uniso both use it): moored, it frames the island
 var view_f := Vector2.ZERO  # the same, eased and unrounded
 var tithes := 0            # how many times the tithe has been paid this run
@@ -4137,6 +4139,14 @@ func _web(seed_v: int) -> ImageTexture:
 	return ImageTexture.create_from_image(img)
 
 
+func _isle_front(feet: Vector2) -> void:
+	var at := _isle_rect().position
+	for f in ISLE_FRONT:
+		var r: Rect2 = f[0]
+		if feet.y < at.y + f[1]:
+			world.draw_texture_rect_region(tex.isle_b, Rect2(at + r.position, r.size), r)
+
+
 func _draw_lamp(c: Vector2i) -> void:
 	# the Dead Lamp, darkened; without its art, a plain dark post
 	var o := iso(Vector2(c)).round()
@@ -4234,6 +4244,8 @@ func _draw_world() -> void:
 			# smoothed position: the sprite glides between tiles instead of stepping a pixel at a time
 			draw_pos = draw_pos.lerp(iso(pos), clampf(_dt_draw * 20.0, 0.0, 1.0)) if draw_pos != Vector2.ZERO else iso(pos)
 			_draw_player(draw_pos, pt, facing, walk_phase, walk_amp)
+			if land.has(c):
+				_isle_front(draw_pos)
 		for id in players:
 			# the other player: the second avatar, in the same depth order, smoothed the same way
 			var o: Dictionary = players[id]
@@ -4242,13 +4254,10 @@ func _draw_world() -> void:
 				var dp: Vector2 = o.get("dp", Vector2.ZERO)
 				o.dp = dp.lerp(iso(o.pos), clampf(_dt_draw * 20.0, 0.0, 1.0)) if dp != Vector2.ZERO else iso(o.pos)
 				_draw_player(o.dp, tex[okey], o.facing, o.walk_phase, o.walk_amp)
+				if land.has(c):
+					_isle_front(o.dp)
 				other_tex = okey
 				other_draws += 1
-
-	if ([pos] + players.values().map(func(p): return p.pos)).any(func(p): return land.has(cell(p))):
-		var at := _isle_rect().position
-		for r in ISLE_FRONT:
-			world.draw_texture_rect_region(tex.isle_b, Rect2(at + r.position, r.size), r)
 
 	# wires sag between everything electrical
 	var er := _runs("pow")
