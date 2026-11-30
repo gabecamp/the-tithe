@@ -88,7 +88,7 @@ const BUILD := {
 	"dynamo": {"n": "Steam dynamo", "cat": "Power", "cost": {"plate": 2, "wire": 3, "pipe": 1}, "w": 3, "steam": -2, "pow": 4, "debt": 0.3, "d": "Turns 2 steam into 4 power."},
 	"battery": {"n": "Jar battery", "cat": "Power", "cost": {"glass": 2, "wire": 1, "plate": 1}, "w": 2, "debt": 0.2, "d": "Stores surplus power for the night."},
 
-	"net": {"n": "Salvage net", "cat": "Automation", "cost": {"plank": 1, "rope": 3}, "debt": 0.1, "d": "Catches salvage drifting within reach."},
+	"net": {"n": "Salvage net", "cat": "Automation", "cost": {"plank": 1, "rope": 3}, "debt": 0.1, "d": "Goes on the edge and trails in the water. Catches salvage drifting within reach."},
 	"sorter": {"n": "Auto-sorter", "cat": "Automation", "cost": {"plank": 2, "plate": 1, "wire": 1}, "w": 2, "pow": -1, "debt": 0.25, "d": "Turns spare wood, weed and scrap into parts."},
 
 	"catcher": {"n": "Rain catcher", "cat": "Food and water", "cost": {"plank": 1, "scrap": 2}, "d": "A flask every 30 seconds."},

@@ -139,6 +139,9 @@ const ISLE_CELLS := [Vector2i(0, 0), Vector2i(0, -1), Vector2i(0, -2), Vector2i(
 	Vector2i(0, -6), Vector2i(0, -7), Vector2i(0, -8), Vector2i(0, -9), Vector2i(-1, -4), Vector2i(-1, -5), Vector2i(1, -8), Vector2i(1, -9),
 	Vector2i(1, -3), Vector2i(2, -3), Vector2i(3, -3), Vector2i(1, -5), Vector2i(1, -6),   # lower rocks
 	Vector2i(-2, -4), Vector2i(-2, -5), Vector2i(2, -8), Vector2i(2, -9), Vector2i(3, -7), Vector2i(3, -8)]   # side and far rocks
+const NET_SIDES := [Vector2i.RIGHT, Vector2i.DOWN, Vector2i.UP, Vector2i.LEFT]
+const NET_TIE := Vector2(1, 1)   # the end of the net art's line: what is tied to the raft
+const NET_KNOT := Vector2(22, 21)   # where that line meets the mesh
 const ISLE_END := Vector2i(0, -9)   # the Dead Lamp stands at the far end of the dock
 const ISLE_AT := Vector2(45, 360)   # the painting's pixel under the first dock cell
 # the lamp post and mooring posts on the near side of the dock, drawn again over anyone standing behind their foot
@@ -177,7 +180,7 @@ var sfx_counts := {}         # how often each sound fired (read by the play-test
 # Two players on one raft (net.gd holds the peer). The host simulates and writes everything; a client sends what its
 # player does and draws what the host sends. Each player's own state is the PV variables: the host keeps its own in the
 # globals and a friend's in players, and swaps a friend's in (_as) to run the same single-player code for them.
-const PROTO := 3               # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
+const PROTO := 4               # the message version: bump it when the RPCs or the snapshot change; a mismatch is refused
 const SNAP_DT := 0.1             # seconds between snapshots
 const PV := ["pos", "facing", "walk_t", "walk_phase", "walk_amp", "fish_state", "fish_t", "marker_t", "bob", "zone", "zone_w",
 	"pending", "bait", "cast_bait", "cast_t", "hook_cd", "build", "helm", "pops"]
@@ -936,7 +939,7 @@ func _fish(dt: float) -> float:
 		fish_t -= dt
 		if fish_t <= 0.0:
 			fish_state = 2
-			fish_t = 3.5
+			fish_t = randf_range(1.0, 3.0)   # how long there is to strike
 			marker_t = 0.0
 			pending = _roll()
 			zone_w = 0.35 if pending == "" else D.FISH[pending].w
@@ -1602,6 +1605,8 @@ func _hook(g: Vector2) -> void:
 	var d = _hook_at(g)
 	if rod <= 0 or hook_cd > 0.0 or d == null or _ashore():
 		return
+	if debris.any(func(o): return o.hook and _owner(o) == cur) or misses.any(func(o): return o.own == cur):
+		return   # one line each: it has to come back before it is thrown again
 	if d.p.distance_to(pos) > 8.0:
 		say("Too far for the hook.")
 		return
@@ -1671,6 +1676,11 @@ func _place(c: Vector2i) -> void:
 			if tiles.has(c) or not adj:
 				say("Tiles go on open water beside the raft.")
 				return
+			for n in NET_SIDES:
+				var o: Vector2i = c + n
+				if tiles.has(o) and tiles[o].s == "net" and _net_side(o) != Vector2i.ZERO and _net_side(o, c) == Vector2i.ZERO:
+					say("A net hangs there. It needs open water.")
+					return
 			_new_tile(c, "plank")
 			add_debt(0.5, "Raft tile laid")
 		"hull":
@@ -1698,6 +1708,9 @@ func _place(c: Vector2i) -> void:
 			if not tiles.has(c) or tiles[c].s != "":
 				say("That goes on an empty raft tile.")
 				return
+			if build == "net" and _net_side(c) == Vector2i.ZERO:
+				say("A net goes on the edge of the raft, with open water beside it.")
+				return
 			if build == "chute" and count_s("altar") == 0:
 				say("The chute needs an altar to feed.")
 				return
@@ -1709,6 +1722,45 @@ func _place(c: Vector2i) -> void:
 	sfx("build")
 	if build in ["sail", "rudder"] and can_steer():
 		say("The raft answers the rudder. Stand by it and press {repel} to take the helm.")
+	if build != "tile":
+		if cur != 1:
+			_c_placed.rpc_id(cur, build)   # the friend's game holds what it is placing
+		build = ""
+		dirty = true
+
+
+func _net_side(c: Vector2i, taken = null) -> Vector2i:
+	# the open water a net on c trails into (the two sides facing the viewer first); ZERO if c is not on an edge
+	for n in NET_SIDES:
+		if not tiles.has(c + n) and c + n != taken and not _on_isle(c + n):
+			return n
+	return Vector2i.ZERO
+
+
+func _draw_net(c: Vector2i) -> void:
+	var side := _net_side(c)
+	var at := iso(Vector2(c) + Vector2(side) * 0.5).round()
+	var bob := Vector2(0, roundf(sin(run_t * 1.7 + chash(c) % 100)))
+	# the art trails down and to the right of its tie; the other sides are mirrors of it
+	var flip := Vector2(-1.0 if side in [Vector2i.DOWN, Vector2i.LEFT] else 1.0, -1.0 if side in [Vector2i.UP, Vector2i.LEFT] else 1.0)
+	world.draw_set_transform(at + bob, 0.0, flip)
+	world.draw_texture(tex.net, -NET_TIE)
+	world.draw_line(Vector2.ZERO, NET_KNOT - NET_TIE, Color("0a0f14"), 3.0)   # the art's own line is lost in dark water
+	world.draw_line(Vector2.ZERO, NET_KNOT - NET_TIE, Color("d8a070"), 1.0)
+	world.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+func _draw_nets(back: bool) -> void:
+	# the far sides are drawn before the deck, which hides what lies behind it; the near sides after, with their post
+	for c in tiles:
+		if tiles[c].s != "net":
+			continue
+		var side := _net_side(c)
+		if back != (side in [Vector2i.UP, Vector2i.LEFT]):
+			continue
+		_draw_net(c)
+		if not back:
+			world.draw_rect(Rect2(iso(Vector2(c) + Vector2(side) * 0.5).round() - Vector2(3, 4), Vector2(5, 5)), Color("6e4a34"))
 
 
 func _cast(aim = null) -> void:
@@ -2350,6 +2402,13 @@ func _c_say(t) -> void:
 func _c_sfx(n, gain) -> void:
 	if n is String and (gain is float or gain is int):
 		_play(n, float(gain))
+
+
+@rpc("authority", "call_remote", "reliable")
+func _c_placed(id) -> void:
+	if net_role == "client" and id is String and build == id:
+		build = ""
+		dirty = true
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -3749,7 +3808,7 @@ func _machine(c: Vector2i) -> void:
 	var ph := float(chash(c) % 100)
 	var foot := Vector2(t.get_width() / 2.0, t.get_height() - 8)
 	var on := running(id) or (id == "boiler" and steam_sup > 0)
-	if id in ["sail", "net", "tithenet"]:
+	if id in ["sail", "tithenet"]:
 		# sway about the foot; the sail leans with the wind of travel
 		var lean := sin(run_t * 1.3 + ph) * 0.035 + (0.03 if id == "sail" else 0.0)
 		world.draw_set_transform(base.round(), lean, Vector2(1.0 + sin(run_t * 2.1 + ph) * 0.02, 1.0))
@@ -4217,6 +4276,7 @@ func _draw_world() -> void:
 		var bs2 := bt.get_size() * sc2
 		var at2 := (iso(gb) - Vector2(bs2.x / 2.0, bs2.y * 0.55 - rise2 * 10.0)).round()
 		world.draw_texture_rect(bt, Rect2(at2, bs2), false, Color(0.7, 0.85, 0.9, 0.9))
+	_draw_nets(true)
 	# deck first (it is flat, so nothing on it can be hidden by a later tile), then what stands on it
 	if not land.is_empty():
 		world.draw_texture(tex.isle_b, _isle_rect().position)
@@ -4238,6 +4298,8 @@ func _draw_world() -> void:
 			var off := Vector2(float(hsh / 21 % 31) - 15.0, float(hsh / 441 % 13) - 6.0)
 			world.draw_texture(ct, (iso(Vector2(c)) + off - ct.get_size() / 2.0).round())
 
+	_draw_nets(false)
+
 	# steam pipes run along the deck between everything on steam
 	var sr := _runs("steam")
 	for i in range(1, sr.size()):
@@ -4251,7 +4313,7 @@ func _draw_world() -> void:
 
 	var pc := cell(pos)
 	for c in keys:
-		if tiles.has(c) and tiles[c].s != "":
+		if tiles.has(c) and tiles[c].s != "" and tiles[c].s != "net":
 			_machine(c)
 		if c == isle.lamp and land.has(c):
 			_draw_lamp(c)
@@ -4438,7 +4500,47 @@ func _draw_world() -> void:
 
 # ---------- checks ----------
 
+func _check_playtest() -> void:
+	new_run()
+	tiles.clear()
+	for x in 3:
+		for y in 3:
+			_new_tile(Vector2i(x, y), "plank")
+	for k in res:
+		res[k] = 40
+	buoy = 99
+	build = "net"
+	_place(Vector2i(1, 1))
+	assert(tiles[Vector2i(1, 1)].s == "" and build == "net", "a net was placed inland")
+	_place(Vector2i(2, 1))
+	assert(tiles[Vector2i(2, 1)].s == "net" and build == "", "placing did not close")
+	assert(_net_side(Vector2i(2, 1)) == Vector2i.RIGHT)
+	build = "tile"
+	_place(Vector2i(3, 1))
+	assert(not tiles.has(Vector2i(3, 1)), "a tile closed a net in")
+	_place(Vector2i(-1, 1))
+	assert(tiles.has(Vector2i(-1, 1)) and build == "tile", "tiles should keep placing")
+	build = ""
+	rod = 1
+	pos = Vector2(1, 1)
+	debris.clear()
+	misses.clear()
+	for p in [Vector2(5, 1), Vector2(1, 5)]:
+		debris.append({"p": p, "k": "wood", "hook": false, "ghost": false})
+	for d in debris.duplicate():
+		hook_cd = 0.0
+		_hook(d.p)
+	assert(debris.filter(func(d): return d.hook).size() + misses.size() == 1, "two salvage lines out at once")
+	for i in 30:
+		fish_state = 1
+		fish_t = 0.0
+		_fish(0.01)
+		assert(fish_state == 2 and fish_t >= 1.0 and fish_t <= 3.0, "strike window out of 1 to 3 seconds")
+	new_run()
+
+
 func _selfcheck() -> void:
+	_check_playtest()
 	# the workshop pauses the game: a long frame with it open moves no clock, meter or timer
 	_workshop()
 	var t_run := run_t
